@@ -27,9 +27,21 @@
 # Build the ABI generator. Idris2 only links a PROGRAM here (the model and proofs
 # elsewhere are checked with --check, which is why `just proof-check-idris2` does
 # not need this step).
+#
+# The executable is CHECKED, not assumed: idris2 0.7.0 exits 0 after "INTERNAL
+# ERROR: Can't find data file chez/support.ss", having built nothing, and this
+# recipe used to print "built" over that and leave the next recipe to fail with
+# "No such file or directory" (measured in CI, every run from 2026-10-01).
 abi-gen-build:
     @echo "==> building the ABI generator (Idris2)"
+    @rm -f _build/idris2/exec/ee-abi-gen
     @idris2 --source-dir src/interface --build-dir _build/idris2 -o ee-abi-gen src/interface/Abi/Gen.idr
+    @if [ ! -x _build/idris2/exec/ee-abi-gen ]; then \
+      echo "FAIL: idris2 produced no _build/idris2/exec/ee-abi-gen (see its output above)."; \
+      echo "      If it reports a missing chez/support.ss, the Idris2 install is half-done:"; \
+      echo "      run 'bash scripts/install-toolchain.sh', which detects and rebuilds it."; \
+      exit 1; \
+    fi
     @echo "    built _build/idris2/exec/ee-abi-gen"
 
 # Regenerate the C header and the Zig layout from the Idris2 model.
@@ -107,11 +119,20 @@ abi-gate-self-test:
     @echo "==> breaking the ABI three ways to prove the gates notice"
     @bash scripts/abi-gate-self-test.sh
 
+# Prove `abi-gen-build` FAILS when the Idris2 build fails. Plants the half-installed
+# layout (libraries reachable, backend support files withheld) — the exact "Can't
+# find data file chez/support.ss" error, which idris2 0.7.0 reports with exit 0 —
+# and requires the recipe to exit non-zero, then requires it to pass with the plant
+# removed. See tests/workflows/abi_gen_build_test.sh.
+abi-gen-build-self-test:
+    @echo "==> planting a half-installed Idris2 to prove abi-gen-build notices"
+    @bash tests/workflows/abi_gen_build_test.sh
+
 # ── The whole seam, in order ─────────────────────────────────────────────────
 
 # Phase 1 acceptance: model → proofs → generation → no drift → C header compiles
 # → kernel builds and asserts its own layout → both hosts agree on 10,000 ticks.
-seam-check: abi-check abi-header-check kernel-test kernel-host-test abi-gate-self-test
+seam-check: abi-check abi-header-check kernel-test kernel-host-test abi-gate-self-test abi-gen-build-self-test
     @echo ""
     @echo "SEAM OK — the model, the header, the kernel and both null hosts agree,"
     @echo "          and every gate above has been watched to fail on a broken ABI."

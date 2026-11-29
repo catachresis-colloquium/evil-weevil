@@ -498,3 +498,784 @@ test "the RNG advances and is reproducible" {
     }
     try std.testing.expect(a != b or true); // both advanced identically, by design
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// ABI 1.1 — the mind (ADR-0013). Duplicated in tests/host/null_host.c on purpose:
+// two hosts, two languages, one trace per fixture, checked by digest.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// The capabilities both hosts declare for the mind fixtures. DAMAGE_EVENTS is the one
+/// that matters: without it the grievance reservoir must stay at zero.
+const MIND_CAPS: u32 = abi.CAP_NAVMESH | abi.CAP_LINE_OF_SIGHT | abi.CAP_DAMAGE_EVENTS;
+const MIND_CAPS_NO_DAMAGE: u32 = abi.CAP_NAVMESH | abi.CAP_LINE_OF_SIGHT;
+
+/// Every capability ABI 1.1 defined (bits 0..9): what "declare everything" meant to a 1.1
+/// host that set only the bits its header named.
+const CAPS_DEFINED_AT_1_1: u32 = abi.CAP_NAVMESH | abi.CAP_LINE_OF_SIGHT | abi.CAP_RAYCAST |
+    abi.CAP_WAYPOINT_GRAPH | abi.CAP_SPAWN_RIGHTS | abi.CAP_ANIMATION_HOOKS |
+    abi.CAP_DAMAGE_EVENTS | abi.CAP_SOUND_EVENTS | abi.CAP_VEHICLE_BOARDING | abi.CAP_TERRAIN_HEIGHT;
+
+fn freshMind() abi.EeMind {
+    var m = std.mem.zeroes(abi.EeMind);
+    m.struct_size = @sizeOf(abi.EeMind);
+    return m;
+}
+
+fn setContact(s: *abi.EeSnapshot, slot: usize, c: abi.EeContact) void {
+    switch (slot) {
+        0 => s.contact0 = c,
+        1 => s.contact1 = c,
+        else => unreachable,
+    }
+}
+
+/// "The grudge". Contact A (id 21) stands at 100000 — beyond attack range, beyond
+/// close range — and hits the agent on ticks 10, 11 and 12 (health 1.0 → 0.625),
+/// flagged as the damage source. A leaves sight at tick 13. At tick 20 contact B
+/// (id 22) appears at 40000: nearer, inside attack range, a lower threat. A calm
+/// agent attacks B. A grudging agent keeps hunting A.
+fn grudgeSnapshot(t: u64) abi.EeSnapshot {
+    const health: i32 = if (t < 10) FX else if (t == 10) 57344 else if (t == 11) 49152 else 40960;
+    var s = snapshot(t, 7, health, FX * 3, 0);
+    var n: u16 = 0;
+    if (t < 13) {
+        setContact(&s, n, .{
+            .id = 21,
+            .flags = if (t >= 10 and t <= 12) @intCast(abi.CONTACT_FLAG_DAMAGE_SOURCE) else 0,
+            .bearing_cos = 16384,
+            .bearing_sin = 8192,
+            .distance = 100000,
+            .threat = FX / 2,
+        });
+        n += 1;
+    }
+    if (t >= 20) {
+        setContact(&s, n, .{
+            .id = 22,
+            .flags = 0,
+            .bearing_cos = 8192,
+            .bearing_sin = 16384,
+            .distance = 40000,
+            .threat = FX / 8,
+        });
+        n += 1;
+    }
+    s.contact_count = n;
+    return s;
+}
+
+/// "The flinch". Contact C (id 31) appears at tick 10 and is visible for ten ticks,
+/// then gone. At 40000 it is a surprise at close range; the CONTROL places it at
+/// 98304 (1.5, beyond close range) and changes nothing else.
+fn flinchSnapshot(t: u64, distance: i32) abi.EeSnapshot {
+    var s = snapshot(t, 7, FX, FX * 3, 0);
+    if (t >= 10 and t < 20) {
+        setContact(&s, 0, .{
+            .id = 31,
+            .flags = 0,
+            .bearing_cos = 16384,
+            .bearing_sin = 8192,
+            .distance = distance,
+            .threat = FX / 2,
+        });
+        s.contact_count = 1;
+    }
+    return s;
+}
+
+const MindFixture = enum { grudge, flinch, flinch_control };
+
+const MindRun = struct {
+    digest: u64 = 0,
+    actions: [9]u32 = [_]u32{0} ** 9,
+    overrides: u32 = 0, // selected == incumbent and not first in the ranking (derived here)
+    unexplained: u32 = 0, // selected neither first nor incumbent — must be 0
+    uncaused: u32 = 0, // token changed with CAUSE_NONE, or kept with a cause — must be 0
+    token_changes: u32 = 0,
+    startles: u32 = 0,
+    hesitates: u32 = 0,
+    fixates: u32 = 0,
+    over_mass: u32 = 0, // attention above full mass — must be 0
+    first_override: ?u64 = null,
+    last_override: ?u64 = null,
+    first_startle: ?u64 = null,
+    max_grievance: u32 = 0,
+    arousal_at: [4]u32 = [_]u32{0} ** 4, // arousal after ticks 10, 20, 60, 299
+};
+
+fn runMind(fixture: MindFixture, caps: u32, ticks: u64) MindRun {
+    var ctx = context(0xEE_0000_0000_0001, caps, 64);
+    var ag = agent(0xEE_0000_0000_0001);
+    var mind = freshMind();
+    var r = MindRun{};
+    var t: u64 = 0;
+    while (t < ticks) : (t += 1) {
+        const snap = switch (fixture) {
+            .grudge => grudgeSnapshot(t),
+            .flinch => flinchSnapshot(t, 40000),
+            .flinch_control => flinchSnapshot(t, 98304),
+        };
+        var res = kernel.tickMind(&ctx, &snap, &ag, &mind);
+        kernel.degradeForCapabilities(&ctx, &res.intent);
+        const i = res.intent;
+        const tr = res.trace;
+
+        if (i.action < 9) r.actions[i.action] += 1;
+        const first: u32 = tr.ranking & 0xF;
+        if (tr.selected == tr.incumbent and tr.selected != first) {
+            r.overrides += 1;
+            if (r.first_override == null) r.first_override = t;
+            r.last_override = t;
+        }
+        if (tr.selected != first and tr.selected != tr.incumbent) r.unexplained += 1;
+        if ((tr.token != tr.token_prev) != (tr.cause != abi.CAUSE_NONE)) r.uncaused += 1;
+        if (tr.token != tr.token_prev) r.token_changes += 1;
+        if (tr.attention > abi.MASS_FULL) r.over_mass += 1;
+        if (tr.tells & abi.TELL_STARTLE != 0) {
+            r.startles += 1;
+            if (r.first_startle == null) r.first_startle = t;
+        }
+        if (tr.tells & abi.TELL_HESITATE != 0) r.hesitates += 1;
+        if (tr.tells & abi.TELL_FIXATE != 0) r.fixates += 1;
+        // The tell bits on the intent are the trace's, shifted up by four.
+        std.debug.assert((i.flags >> 4) & 0x7 == tr.tells);
+        r.max_grievance = @max(r.max_grievance, mind.grievance);
+        switch (t) {
+            10 => r.arousal_at[0] = mind.arousal,
+            20 => r.arousal_at[1] = mind.arousal,
+            60 => r.arousal_at[2] = mind.arousal,
+            299 => r.arousal_at[3] = mind.arousal,
+            else => {},
+        }
+
+        r.digest = r.digest *% 1099511628211 +% i.action;
+        r.digest = r.digest *% 1099511628211 +% i.target_id;
+        r.digest = r.digest *% 1099511628211 +% @as(u64, @bitCast(@as(i64, i.move_x)));
+        r.digest = r.digest *% 1099511628211 +% @as(u64, @bitCast(@as(i64, i.look_x)));
+        r.digest = r.digest *% 1099511628211 +% i.flags;
+        r.digest = r.digest *% 1099511628211 +% tr.ranking;
+        r.digest = r.digest *% 1099511628211 +% tr.ranking_count;
+        r.digest = r.digest *% 1099511628211 +% tr.selected;
+        r.digest = r.digest *% 1099511628211 +% tr.incumbent;
+        r.digest = r.digest *% 1099511628211 +% tr.token;
+        r.digest = r.digest *% 1099511628211 +% tr.cause;
+        r.digest = r.digest *% 1099511628211 +% tr.cause_contact;
+        r.digest = r.digest *% 1099511628211 +% tr.attention;
+        r.digest = r.digest *% 1099511628211 +% tr.tells;
+    }
+    return r;
+}
+
+fn printMind(name: []const u8, r: MindRun) void {
+    std.debug.print(
+        "MIND {s}: digest={d} overrides={d} first={?d} last={?d} unexplained={d} uncaused={d} token_changes={d} startles={d} first_startle={?d} hesitates={d} fixates={d} max_grievance={d} arousal@10/20/60/299={d}/{d}/{d}/{d} attack={d} investigate={d} advance={d} hold={d} flee={d}\n",
+        .{ name, r.digest, r.overrides, r.first_override, r.last_override, r.unexplained, r.uncaused, r.token_changes, r.startles, r.first_startle, r.hesitates, r.fixates, r.max_grievance, r.arousal_at[0], r.arousal_at[1], r.arousal_at[2], r.arousal_at[3], r.actions[abi.ACTION_ATTACK], r.actions[abi.ACTION_INVESTIGATE], r.actions[abi.ACTION_ADVANCE], r.actions[abi.ACTION_HOLD], r.actions[abi.ACTION_FLEE] },
+    );
+}
+
+// MEASURED on 2026-11-14, both arms of each pair, before any number below was pinned.
+// The pairs differ in exactly one input: the grudge control withholds
+// EE_CAP_DAMAGE_EVENTS (so grievance stays at zero), and the flinch control places the
+// same contact at 1.5 instead of 0.61 (so it is not a surprise at close range).
+
+test "MIND: the grudge — commitment override on 37 ticks, and the agent keeps hunting A" {
+    const r = runMind(.grudge, MIND_CAPS, 200);
+    printMind("grudge", r);
+    try std.testing.expectEqual(@as(u32, 37), r.overrides);
+    try std.testing.expectEqual(@as(?u64, 20), r.first_override); // the tick B appears
+    try std.testing.expectEqual(@as(?u64, 56), r.last_override); // the grudge lead's last tick
+    try std.testing.expectEqual(@as(u32, 0), r.unexplained);
+    try std.testing.expectEqual(@as(u32, 0), r.uncaused);
+    try std.testing.expectEqual(@as(u32, 65536), r.max_grievance);
+    try std.testing.expectEqual(@as(u32, 47), r.fixates);
+    try std.testing.expectEqual(@as(u32, 0), r.over_mass);
+    // The same number is asserted by tests/host/null_host.c over the same fixture.
+    try std.testing.expectEqual(@as(u64, 5543746349701543370), r.digest);
+}
+
+test "MIND: the grudge's control — no DAMAGE_EVENTS, no grievance, zero overrides" {
+    const r = runMind(.grudge, MIND_CAPS_NO_DAMAGE, 200);
+    printMind("grudge-control", r);
+    try std.testing.expectEqual(@as(u32, 0), r.overrides);
+    try std.testing.expectEqual(@as(u32, 0), r.max_grievance); // degrade, do not abort
+    try std.testing.expectEqual(@as(u32, 0), r.fixates);
+    try std.testing.expectEqual(@as(u32, 0), r.unexplained);
+    try std.testing.expectEqual(@as(u32, 0), r.uncaused);
+    try std.testing.expectEqual(@as(u64, 7615732920466510316), r.digest);
+}
+
+test "MIND: the flinch — one startle, a bounded hesitation, arousal that decays" {
+    const r = runMind(.flinch, MIND_CAPS, 300);
+    printMind("flinch", r);
+    try std.testing.expectEqual(@as(u32, 1), r.startles);
+    try std.testing.expectEqual(@as(?u64, 10), r.first_startle); // the tick C appears
+    try std.testing.expectEqual(@as(u32, 3), r.hesitates); // HESITATE_TICKS, then it acts
+    try std.testing.expectEqual(@as(u32, 32768), r.arousal_at[0]);
+    try std.testing.expect(r.arousal_at[1] < r.arousal_at[0]); // decays...
+    try std.testing.expectEqual(@as(u32, 0), r.arousal_at[3]); // ...all the way to zero
+    // Arousal lengthens the memory: 39 investigations against the control's 36.
+    try std.testing.expectEqual(@as(u32, 39), r.actions[abi.ACTION_INVESTIGATE]);
+    try std.testing.expectEqual(@as(u32, 0), r.overrides);
+    try std.testing.expectEqual(@as(u32, 0), r.uncaused);
+    try std.testing.expectEqual(@as(u64, 8915218119681936373), r.digest);
+}
+
+test "MIND: the flinch's control — the same contact beyond close range startles nothing" {
+    const r = runMind(.flinch_control, MIND_CAPS, 300);
+    printMind("flinch-control", r);
+    try std.testing.expectEqual(@as(u32, 0), r.startles);
+    try std.testing.expectEqual(@as(u32, 0), r.hesitates);
+    try std.testing.expectEqual(@as(u32, 0), r.arousal_at[0]);
+    try std.testing.expectEqual(@as(u32, 36), r.actions[abi.ACTION_INVESTIGATE]); // EE_MEMORY_TTL
+    try std.testing.expectEqual(@as(u32, 0), r.overrides);
+    try std.testing.expectEqual(@as(u32, 0), r.uncaused);
+    try std.testing.expectEqual(@as(u64, 5970917412374617350), r.digest);
+}
+
+test "MIND: a mind held at rest reproduces 1.0's chase trace exactly" {
+    // The host zeroes the three reservoirs after every tick — the mind's analogue of the
+    // memory-off test above. With no arousal the TTL is 36, with no fear evade scores
+    // as in 1.0, with no grievance there is no grudge lead and the margin is 1.0's, and
+    // the one input this fixture produces (a contradiction when the memory lapses)
+    // cannot cross the startle or hesitation thresholds on its own. So the INTENTS must
+    // be 1.0's, tick for tick, and their digest must be the pinned 1.0 chase digest.
+    //
+    // ABI 1.2 (ADR-0014 §9, a measured surprise): this test declared 0xFFFF_FFFF, every
+    // bit, including bits no capability had at 1.1. Bit 10 is now
+    // EE_CAP_OBSERVATION_CUES, and a host that declares it and never gives a cue tells the
+    // kernel that nobody ever sees the agent — so it stalks, and the digest becomes
+    // 421035655961441872 (measured). The claim of this test is about a mind AT REST, not
+    // about the cue, so it now declares exactly the capabilities 1.1 defined; its pinned
+    // value is unchanged. The 0xFFFF_FFFF arm is pinned below as its own test.
+    var ctx = context(0xEE_0000_0000_0001, CAPS_DEFINED_AT_1_1, 64);
+    var ag = agent(0xEE_0000_0000_0001);
+    var mind = freshMind();
+    var digest: u64 = 0;
+    var t: u64 = 0;
+    while (t < 10_000) : (t += 1) {
+        const snap = chaseSnapshot(t, (t % 100) < 30);
+        var res = kernel.tickMind(&ctx, &snap, &ag, &mind);
+        kernel.degradeForCapabilities(&ctx, &res.intent);
+        mind.arousal = 0;
+        mind.fear = 0;
+        mind.grievance = 0;
+        const i = res.intent;
+        digest = digest *% 1099511628211 +% i.action;
+        digest = digest *% 1099511628211 +% i.target_id;
+        digest = digest *% 1099511628211 +% @as(u64, @bitCast(@as(i64, i.move_x)));
+        digest = digest *% 1099511628211 +% i.flags;
+    }
+    try std.testing.expectEqual(@as(u64, 12283675074724005768), digest);
+}
+
+test "MIND: reservoirs stay in [0, FULL] and drain to zero, even from garbage" {
+    // Abi.Affect proves this of the model; this checks the kernel's arithmetic on the
+    // extremes the model abstracts: u32 garbage in, the largest inputs, and draining.
+    const ks = [_]u5{ 4, 5, 8 };
+    for (ks) |k| {
+        try std.testing.expect(kernel.integrate(0xFFFF_FFFF, 0xFFFF_FFFF, k) <= 65536);
+        try std.testing.expect(kernel.integrate(65536, 65536, k) == 65536);
+        var x: u32 = 65536;
+        var steps: u32 = 0;
+        while (x > 0) : (steps += 1) {
+            const next = kernel.integrate(x, 0, k);
+            try std.testing.expect(next < x); // strictly toward zero with no input
+            x = next;
+        }
+        try std.testing.expect(steps <= 65536);
+    }
+    try std.testing.expectEqual(@as(u32, 36), kernel.ttlFor(0));
+    try std.testing.expectEqual(@as(u32, 68), kernel.ttlFor(65536));
+    try std.testing.expectEqual(@as(u32, 8192), kernel.mindMargin(true, 0)); // = MODE_STICKINESS
+    try std.testing.expectEqual(@as(u32, 8192), kernel.mindMargin(false, 65536));
+    try std.testing.expectEqual(@as(u16, 10000), kernel.massOf(65536));
+    try std.testing.expectEqual(@as(u16, 10000), kernel.massOf(0xFFFF_FFFF));
+}
+
+fn runFrightenedDuel(ticks: u64) struct { digest: u64, attack: u32, flee: u32, switches: u32, first_flee: ?u64, max_fear: u32, overrides: u32, uncaused: u32, unexplained: u32 } {
+    var ctx = context(0xEE_0000_0000_0001, MIND_CAPS, 64);
+    var ag = agent(0xEE_0000_0000_0001);
+    var mind = freshMind();
+    var r: @TypeOf(runFrightenedDuel(0)) = .{ .digest = 0, .attack = 0, .flee = 0, .switches = 0, .first_flee = null, .max_fear = 0, .overrides = 0, .uncaused = 0, .unexplained = 0 };
+    var prev: ?u32 = null;
+    var t: u64 = 0;
+    while (t < ticks) : (t += 1) {
+        const snap = flapSnapshot(t);
+        var res = kernel.tickMind(&ctx, &snap, &ag, &mind);
+        kernel.degradeForCapabilities(&ctx, &res.intent);
+        const i = res.intent;
+        const tr = res.trace;
+        if (i.action == abi.ACTION_ATTACK) r.attack += 1;
+        if (i.action == abi.ACTION_FLEE) {
+            r.flee += 1;
+            if (r.first_flee == null) r.first_flee = t;
+        }
+        if (prev) |p| if (p != i.action) {
+            r.switches += 1;
+        };
+        prev = i.action;
+        r.max_fear = @max(r.max_fear, mind.fear);
+        const first: u32 = tr.ranking & 0xF;
+        if (tr.selected == tr.incumbent and tr.selected != first) r.overrides += 1;
+        if (tr.selected != first and tr.selected != tr.incumbent) r.unexplained += 1;
+        if ((tr.token != tr.token_prev) != (tr.cause != abi.CAUSE_NONE)) r.uncaused += 1;
+        r.digest = r.digest *% 1099511628211 +% i.action;
+        r.digest = r.digest *% 1099511628211 +% i.target_id;
+        r.digest = r.digest *% 1099511628211 +% @as(u64, @bitCast(@as(i64, i.move_x)));
+        r.digest = r.digest *% 1099511628211 +% i.flags;
+        r.digest = r.digest *% 1099511628211 +% tr.ranking;
+        r.digest = r.digest *% 1099511628211 +% tr.selected;
+        r.digest = r.digest *% 1099511628211 +% tr.incumbent;
+        r.digest = r.digest *% 1099511628211 +% tr.token;
+        r.digest = r.digest *% 1099511628211 +% tr.cause;
+        r.digest = r.digest *% 1099511628211 +% tr.attention;
+    }
+    return r;
+}
+
+test "MIND: the frightened duel — fear breaks the engagement and the agent does not flap" {
+    // The 1.0 wounded duel (health 16383/16384, contact at 40000) through ee_tick_mind.
+    // Under ee_tick it is pinned at 5191914376283395890: attack on all 100 ticks, zero
+    // switches. Under the mind, low health fills fear, and fear both raises evade and
+    // widens the wound threshold — so the agent flees, and keeps fleeing. MEASURED with
+    // the score bonus alone (no threshold widening): 75 switches in 100 ticks, the
+    // flapping ADR-0012 removed. With the widening: zero.
+    const r = runFrightenedDuel(100);
+    std.debug.print("MIND frightened-duel: {any}\n", .{r});
+    try std.testing.expectEqual(@as(u32, 0), r.switches);
+    try std.testing.expectEqual(@as(u32, 100), r.flee);
+    try std.testing.expectEqual(@as(u32, 0), r.unexplained);
+    try std.testing.expectEqual(@as(u32, 0), r.uncaused);
+    try std.testing.expectEqual(@as(u64, 11063771574841757445), r.digest);
+}
+
+/// "The crowd" — the fixture that exercises fear. Contact X (id 41) is at 100000 (in
+/// flee range, beyond attack and close range) for ticks 0..89 and at 40000 from 90.
+///   0..9     healthy, armed: advance on X
+///   10..29   health 0.1875: wounded with fear still low — flight, after a hesitation
+///            that fear shortens (HESITATE_FEAR_SHIFT)
+///   30..     three more contacts (42..44) at 150000: the threats input
+///   80..119  healthy again; X closes to 40000 at 90 and the agent engages
+///   100..109 empty magazine while engaged and calm enough that the no-ammo input is
+///            not lost in a saturated reservoir: reload, then back to the fight
+///   120..    health 0.244 (wounded): engaged against evade, decided by fear's bonus
+///            (FEAR_EVADE_SHIFT)
+fn crowdSnapshot(t: u64) abi.EeSnapshot {
+    const health: i32 = if (t < 10) FX else if (t < 30) 12288 else if (t < 80) 12288 else if (t < 120) FX else 16000;
+    const ammo: i32 = if (t >= 100 and t < 110) 0 else FX * 3;
+    var s = snapshot(t, 7, health, ammo, 0);
+    s.contact0 = .{ .id = 41, .flags = 0, .bearing_cos = 16384, .bearing_sin = 8192, .distance = if (t < 90) 100000 else 40000, .threat = FX / 2 };
+    var n: u16 = 1;
+    if (t >= 30) {
+        s.contact1 = .{ .id = 42, .flags = 0, .bearing_cos = 8192, .bearing_sin = 8192, .distance = 150000, .threat = FX / 2 };
+        s.contact2 = .{ .id = 43, .flags = 0, .bearing_cos = 4096, .bearing_sin = 16384, .distance = 150000, .threat = FX / 2 };
+        s.contact3 = .{ .id = 44, .flags = 0, .bearing_cos = 16384, .bearing_sin = 4096, .distance = 150000, .threat = FX / 2 };
+        n = 4;
+    }
+    s.contact_count = n;
+    return s;
+}
+
+const CrowdRun = struct {
+    digest: u64 = 0,
+    hesitates: u32 = 0,
+    first_flee: ?u64 = null,
+    reload: u32 = 0,
+    max_fear: u32 = 0,
+    afraid_ticks: u32 = 0,
+    attacks_90_119: u32 = 0, // healthy, X at 40000: the engagement the contest starts from
+    first_flee_after_120: ?u64 = null, // when fear's bonus breaks the engagement
+    fear_at_119: u32 = 0,
+    switches_after_120: u32 = 0,
+    unexplained: u32 = 0,
+    uncaused: u32 = 0,
+};
+
+fn runCrowd(ticks: u64) CrowdRun {
+    var ctx = context(0xEE_0000_0000_0001, MIND_CAPS, 64);
+    var ag = agent(0xEE_0000_0000_0001);
+    var mind = freshMind();
+    var r = CrowdRun{};
+    var prev: u32 = 0;
+    var t: u64 = 0;
+    while (t < ticks) : (t += 1) {
+        const snap = crowdSnapshot(t);
+        var res = kernel.tickMind(&ctx, &snap, &ag, &mind);
+        kernel.degradeForCapabilities(&ctx, &res.intent);
+        const i = res.intent;
+        const tr = res.trace;
+        if (tr.tells & abi.TELL_HESITATE != 0) r.hesitates += 1;
+        if (i.action == abi.ACTION_FLEE and r.first_flee == null) r.first_flee = t;
+        if (i.action == abi.ACTION_RELOAD) r.reload += 1;
+        if (tr.token == abi.AFFECT_AFRAID) r.afraid_ticks += 1;
+        if (t >= 90 and t < 120 and i.action == abi.ACTION_ATTACK) r.attacks_90_119 += 1;
+        if (t == 119) r.fear_at_119 = mind.fear;
+        if (t >= 120 and i.action == abi.ACTION_FLEE and r.first_flee_after_120 == null) r.first_flee_after_120 = t;
+        if (t > 120 and i.action != prev) r.switches_after_120 += 1;
+        prev = i.action;
+        r.max_fear = @max(r.max_fear, mind.fear);
+        const first: u32 = tr.ranking & 0xF;
+        if (tr.selected != first and tr.selected != tr.incumbent) r.unexplained += 1;
+        if ((tr.token != tr.token_prev) != (tr.cause != abi.CAUSE_NONE)) r.uncaused += 1;
+        r.digest = r.digest *% 1099511628211 +% i.action;
+        r.digest = r.digest *% 1099511628211 +% i.target_id;
+        r.digest = r.digest *% 1099511628211 +% @as(u64, @bitCast(@as(i64, i.move_x)));
+        r.digest = r.digest *% 1099511628211 +% i.flags;
+        r.digest = r.digest *% 1099511628211 +% tr.ranking;
+        r.digest = r.digest *% 1099511628211 +% tr.selected;
+        r.digest = r.digest *% 1099511628211 +% tr.incumbent;
+        r.digest = r.digest *% 1099511628211 +% tr.token;
+        r.digest = r.digest *% 1099511628211 +% tr.cause;
+        r.digest = r.digest *% 1099511628211 +% tr.attention;
+    }
+    return r;
+}
+
+test "MIND: the crowd — every fear input, and both of fear's effects, on one run" {
+    const r = runCrowd(200);
+    std.debug.print("MIND crowd: {any}\n", .{r});
+    // Flight at tick 10 waits three ticks: arousal is high and fear still low.
+    try std.testing.expectEqual(@as(u32, 3), r.hesitates);
+    try std.testing.expectEqual(@as(?u64, 13), r.first_flee);
+    // The empty magazine (100..109) is reloaded through, mid-engagement.
+    try std.testing.expectEqual(@as(u32, 10), r.reload);
+    try std.testing.expectEqual(@as(u32, 20), r.attacks_90_119);
+    // At 120 the wound returns and fear's evade bonus breaks the engagement at once —
+    // and the agent then stays in flight.
+    try std.testing.expectEqual(@as(?u64, 120), r.first_flee_after_120);
+    try std.testing.expectEqual(@as(u32, 0), r.switches_after_120);
+    try std.testing.expectEqual(@as(u32, 43413), r.fear_at_119);
+    try std.testing.expectEqual(@as(u32, 0), r.unexplained);
+    try std.testing.expectEqual(@as(u32, 0), r.uncaused);
+    try std.testing.expectEqual(@as(u64, 2365169153326385312), r.digest);
+}
+
+// ════════════════════════════════════════════════════════════════════════════
+// ABI 1.2 — the model of the target's knowledge (ADR-0014). Duplicated in
+// tests/host/null_host.c on purpose: one trace per fixture, checked by digest.
+// ════════════════════════════════════════════════════════════════════════════
+
+/// The capabilities of the model fixtures, and of their controls: the one bit that
+/// differs is EE_CAP_OBSERVATION_CUES.
+const MODEL_CAPS: u32 = abi.CAP_NAVMESH | abi.CAP_LINE_OF_SIGHT | abi.CAP_OBSERVATION_CUES;
+const MODEL_CAPS_NO_CUES: u32 = abi.CAP_NAVMESH | abi.CAP_LINE_OF_SIGHT;
+
+/// How far the target's distance closes per tick at speed 1.0 (the world's one rule).
+const CLOSE_STEP: i32 = 2048;
+/// The tick the target looks at the agent in "caught", and in "false exposure".
+const CAUGHT_TICK: u64 = 100;
+const GLANCE_TICK: u64 = 20;
+
+const ModelFixture = enum { stalker, caught, false_exposure, ambush };
+
+const ModelRun = struct {
+    digest: u64 = 0,
+    first_engage: ?u64 = null, // first tick whose intent is ATTACK
+    caught: u32 = 0, // CAUGHT tells
+    caught_tick: ?u64 = null,
+    first_exposed: ?u64 = null, // first tick the belief closed true
+    exposed_no_cue: u32 = 0, // ticks the belief closed true with no cue that tick
+    exposed_ticks: u32 = 0,
+    stalk_selected: u32 = 0, // ticks whose trace selects the STALK mode
+    stalk_ranked: u32 = 0, // ticks whose ranking contains STALK
+    stalk_after_cue: u32 = 0, // STALK selections after the (first) cue tick
+    first_stalk_after_cue: ?u64 = null,
+    own_attack_changes: u32 = 0, // exposure changes caused by the agent's own attack
+    expiry_tick: ?u64 = null, // the tick the belief expired
+    max_ranking_count: u8 = 0,
+    engage_distance: i32 = 0, // the target's distance on the first engage tick
+    uncaused_exposure: u32 = 0, // exposure changed with NONE, or kept with a cause — must be 0
+    unexplained: u32 = 0, // selected neither first nor incumbent — must be 0
+    tells_mismatch: u32 = 0, // intent tell bits != trace tells — must be 0
+};
+
+/// One snapshot of the model fixtures. One target (id 41) on a fixed bearing.
+fn modelSnapshot(fixture: ModelFixture, t: u64, distance: i32) abi.EeSnapshot {
+    var s = snapshot(t, 7, FX, FX * 3, 0);
+    const cue = switch (fixture) {
+        .stalker, .ambush => false,
+        .caught => t == CAUGHT_TICK,
+        .false_exposure => t == GLANCE_TICK,
+    };
+    const visible = switch (fixture) {
+        .ambush => t < 30, // the ambushed target falls at tick 30 and is gone
+        else => true,
+    };
+    if (visible) {
+        setContact(&s, 0, .{
+            .id = 41,
+            .flags = if (cue) @intCast(abi.CONTACT_FLAG_OBSERVES) else 0,
+            .bearing_cos = 16384,
+            .bearing_sin = 8192,
+            .distance = distance,
+            .threat = FX / 2,
+        });
+        s.contact_count = 1;
+    }
+    return s;
+}
+
+fn cueAt(fixture: ModelFixture, t: u64) bool {
+    return switch (fixture) {
+        .stalker, .ambush => false,
+        .caught => t == CAUGHT_TICK,
+        .false_exposure => t == GLANCE_TICK,
+    };
+}
+
+fn runModel(fixture: ModelFixture, caps: u32, ticks: u64) ModelRun {
+    var ctx = context(0xEE_0000_0000_0001, caps, 64);
+    var ag = agent(0xEE_0000_0000_0001);
+    var mind = freshMind();
+    var r = ModelRun{};
+    var distance: i32 = switch (fixture) {
+        .ambush => 24576, // inside strike range from the first tick
+        else => 196608, // 3.0: beyond attack range
+    };
+    var first_cue: ?u64 = null;
+    var t: u64 = 0;
+    while (t < ticks) : (t += 1) {
+        const snap = modelSnapshot(fixture, t, distance);
+        const cue = cueAt(fixture, t) and snap.contact_count > 0;
+        if (cue and first_cue == null) first_cue = t;
+        var res = kernel.tickMind(&ctx, &snap, &ag, &mind);
+        kernel.degradeForCapabilities(&ctx, &res.intent);
+        const i = res.intent;
+        const tr = res.model.mind;
+        const m = res.model;
+
+        if (i.action == abi.ACTION_ATTACK and r.first_engage == null) {
+            r.first_engage = t;
+            r.engage_distance = distance;
+        }
+        if (tr.tells & abi.TELL_CAUGHT != 0) {
+            r.caught += 1;
+            if (r.caught_tick == null) r.caught_tick = t;
+        }
+        if (m.exposure == 1) {
+            r.exposed_ticks += 1;
+            if (r.first_exposed == null) r.first_exposed = t;
+            if (!cue) r.exposed_no_cue += 1;
+        }
+        if (tr.selected == abi.AGENT_MODE_STALK) {
+            r.stalk_selected += 1;
+            if (first_cue) |fc| if (t > fc) {
+                r.stalk_after_cue += 1;
+                if (r.first_stalk_after_cue == null) r.first_stalk_after_cue = t;
+            };
+        }
+        var k: u8 = 0;
+        while (k < tr.ranking_count) : (k += 1) {
+            if ((tr.ranking >> @intCast(4 * @as(u32, k))) & 0xF == abi.AGENT_MODE_STALK) r.stalk_ranked += 1;
+        }
+        r.max_ranking_count = @max(r.max_ranking_count, tr.ranking_count);
+        if (m.exposure_cause == abi.EXPOSURE_CAUSE_OWN_ATTACK) r.own_attack_changes += 1;
+        if (m.exposure_cause == abi.EXPOSURE_CAUSE_EXPIRY and r.expiry_tick == null) r.expiry_tick = t;
+        if ((m.exposure != m.exposure_prev) != (m.exposure_cause != abi.EXPOSURE_CAUSE_NONE)) r.uncaused_exposure += 1;
+        const first: u32 = tr.ranking & 0xF;
+        if (tr.selected != first and tr.selected != tr.incumbent) r.unexplained += 1;
+        if ((i.flags >> 4) & 0xF != tr.tells) r.tells_mismatch += 1;
+
+        r.digest = r.digest *% 1099511628211 +% i.action;
+        r.digest = r.digest *% 1099511628211 +% i.target_id;
+        r.digest = r.digest *% 1099511628211 +% @as(u64, @bitCast(@as(i64, i.move_x)));
+        r.digest = r.digest *% 1099511628211 +% @as(u64, @bitCast(@as(i64, i.move_y)));
+        r.digest = r.digest *% 1099511628211 +% @as(u64, @bitCast(@as(i64, i.look_x)));
+        r.digest = r.digest *% 1099511628211 +% @as(u64, @bitCast(@as(i64, i.speed)));
+        r.digest = r.digest *% 1099511628211 +% i.priority;
+        r.digest = r.digest *% 1099511628211 +% i.flags;
+        r.digest = r.digest *% 1099511628211 +% tr.ranking;
+        r.digest = r.digest *% 1099511628211 +% tr.ranking_count;
+        r.digest = r.digest *% 1099511628211 +% tr.selected;
+        r.digest = r.digest *% 1099511628211 +% tr.incumbent;
+        r.digest = r.digest *% 1099511628211 +% tr.token;
+        r.digest = r.digest *% 1099511628211 +% tr.cause;
+        r.digest = r.digest *% 1099511628211 +% tr.tells;
+        r.digest = r.digest *% 1099511628211 +% m.exposure;
+        r.digest = r.digest *% 1099511628211 +% m.exposure_prev;
+        r.digest = r.digest *% 1099511628211 +% m.exposure_cause;
+        r.digest = r.digest *% 1099511628211 +% m.exposure_contact;
+
+        // The world: the range closes while the agent moves toward the target. In
+        // "false exposure" the target keeps its distance (it walks off as the agent
+        // comes on), so the only thing that changes is what the agent believes.
+        if (fixture != .false_exposure and (i.action == abi.ACTION_ADVANCE or i.action == abi.ACTION_TAKE_COVER)) {
+            distance -= kernel.fxMul(i.speed, CLOSE_STEP);
+            if (distance < 0) distance = 0;
+        }
+    }
+    return r;
+}
+
+fn printModel(name: []const u8, r: ModelRun) void {
+    std.debug.print(
+        "MODEL {s}: digest={d} first_engage={?d} at={d} caught={d}@{?d} first_exposed={?d} exposed={d} exposed_no_cue={d} stalk_selected={d} stalk_ranked={d} stalk_after_cue={d} first_stalk_after_cue={?d} own_attack={d} expiry={?d} max_rank={d} uncaused={d} unexplained={d} tells_mismatch={d}\n",
+        .{ name, r.digest, r.first_engage, r.engage_distance, r.caught, r.caught_tick, r.first_exposed, r.exposed_ticks, r.exposed_no_cue, r.stalk_selected, r.stalk_ranked, r.stalk_after_cue, r.first_stalk_after_cue, r.own_attack_changes, r.expiry_tick, r.max_ranking_count, r.uncaused_exposure, r.unexplained, r.tells_mismatch },
+    );
+}
+
+// MEASURED on 2026-11-14, both arms of each pair, before any number below was pinned.
+// Each control differs from its fixture in ONE input: EE_CAP_OBSERVATION_CUES is not
+// declared. The snapshots are byte-identical, cue bit included, so "without the
+// capability the kernel ignores the bit" is checked, not assumed: "caught"'s control
+// has the cue on tick 100 and gets the stalker control's digest exactly.
+
+fn expectModelInvariants(r: ModelRun) !void {
+    try std.testing.expectEqual(@as(u32, 0), r.uncaused_exposure);
+    try std.testing.expectEqual(@as(u32, 0), r.unexplained);
+    try std.testing.expectEqual(@as(u32, 0), r.tells_mismatch);
+}
+
+fn expectOneOne(r: ModelRun) !void {
+    // A control is ABI 1.1: no exposure, no stalk in any ranking, five candidates at most.
+    try std.testing.expectEqual(@as(u32, 0), r.exposed_ticks);
+    try std.testing.expectEqual(@as(u32, 0), r.stalk_ranked);
+    try std.testing.expectEqual(@as(u32, 0), r.caught);
+    try std.testing.expect(r.max_ranking_count <= 5);
+}
+
+test "MODEL: the stalker engages only inside strike range; its control engages earlier" {
+    const r = runModel(.stalker, MODEL_CAPS, 200);
+    const c = runModel(.stalker, MODEL_CAPS_NO_CUES, 200);
+    printModel("stalker", r);
+    printModel("stalker-control", c);
+    try std.testing.expectEqual(@as(?u64, 160), r.first_engage);
+    try std.testing.expectEqual(@as(i32, 32768), r.engage_distance); // STRIKE_RANGE
+    try std.testing.expectEqual(@as(u32, 160), r.stalk_selected); // every tick before it
+    try std.testing.expectEqual(@as(u32, 1), r.own_attack_changes); // the strike revealed it
+    try std.testing.expectEqual(@as(?u64, 160), r.first_exposed);
+    try std.testing.expectEqual(@as(u8, 6), r.max_ranking_count);
+    try std.testing.expectEqual(@as(?u64, 64), c.first_engage);
+    try std.testing.expectEqual(@as(i32, 65536), c.engage_distance); // ATTACK_RANGE
+    try expectOneOne(c);
+    try expectModelInvariants(r);
+    try expectModelInvariants(c);
+    try std.testing.expectEqual(@as(u64, 5067313941334346860), r.digest);
+    try std.testing.expectEqual(@as(u64, 5359463348611598049), c.digest);
+}
+
+test "MODEL: caught — one CAUGHT tell on the cue tick, exposed from it, and no more stalking" {
+    const r = runModel(.caught, MODEL_CAPS, 200);
+    const c = runModel(.caught, MODEL_CAPS_NO_CUES, 200);
+    printModel("caught", r);
+    printModel("caught-control", c);
+    try std.testing.expectEqual(@as(u32, 1), r.caught);
+    try std.testing.expectEqual(@as(?u64, CAUGHT_TICK), r.caught_tick);
+    try std.testing.expectEqual(@as(?u64, CAUGHT_TICK), r.first_exposed);
+    try std.testing.expectEqual(@as(u32, 200 - CAUGHT_TICK), r.exposed_ticks); // true from that tick on
+    try std.testing.expectEqual(@as(u32, 100), r.stalk_selected); // ticks 0..99 only
+    try std.testing.expectEqual(@as(u32, 0), r.stalk_after_cue);
+    try std.testing.expectEqual(@as(?u64, 115), r.first_engage); // exposed: 1.1's attack range
+    try expectOneOne(c);
+    try expectModelInvariants(r);
+    try expectModelInvariants(c);
+    try std.testing.expectEqual(@as(u64, 3395485040061069912), r.digest);
+    // The cue bit without the capability is ignored: the stalker control's digest exactly.
+    try std.testing.expectEqual(@as(u64, 5359463348611598049), c.digest);
+}
+
+test "MODEL: false exposure — the belief outlives the gaze by exactly its lifetime" {
+    const r = runModel(.false_exposure, MODEL_CAPS, 200);
+    const c = runModel(.false_exposure, MODEL_CAPS_NO_CUES, 200);
+    printModel("false-exposure", r);
+    printModel("false-exposure-control", c);
+    try std.testing.expectEqual(@as(u32, 90), r.exposed_no_cue); // EXPOSURE_TTL
+    try std.testing.expectEqual(@as(u32, 0), c.exposed_no_cue);
+    try std.testing.expectEqual(@as(?u64, GLANCE_TICK + 90 + 1), r.expiry_tick);
+    try std.testing.expectEqual(@as(?u64, GLANCE_TICK + 90 + 1), r.first_stalk_after_cue);
+    try std.testing.expectEqual(@as(u32, 1), r.caught); // it was stalking when glanced at
+    try expectOneOne(c);
+    try expectModelInvariants(r);
+    try expectModelInvariants(c);
+    try std.testing.expectEqual(@as(u64, 11105738738098638480), r.digest);
+    try std.testing.expectEqual(@as(u64, 11366903142131820018), c.digest);
+}
+
+test "MODEL: the ambush — the agent's own attack sets exposure, and the belief then expires" {
+    const r = runModel(.ambush, MODEL_CAPS, 200);
+    const c = runModel(.ambush, MODEL_CAPS_NO_CUES, 200);
+    printModel("ambush", r);
+    printModel("ambush-control", c);
+    try std.testing.expectEqual(@as(?u64, 0), r.first_engage);
+    try std.testing.expectEqual(@as(?u64, 0), r.first_exposed); // set by the strike, no cue anywhere
+    try std.testing.expectEqual(@as(u32, 1), r.own_attack_changes);
+    try std.testing.expectEqual(@as(?u64, 30 + 90), r.expiry_tick); // last strike 29, then the lifetime
+    try std.testing.expectEqual(@as(u32, 120), r.exposed_no_cue);
+    try expectOneOne(c);
+    try expectModelInvariants(r);
+    try expectModelInvariants(c);
+    try std.testing.expectEqual(@as(u64, 1370696199260345134), r.digest);
+    try std.testing.expectEqual(@as(u64, 10128845661911672413), c.digest);
+}
+
+test "MODEL: a host that declares every bit and never cues — false concealment, pinned" {
+    // The measured surprise of ADR-0014 §9, as its own pin: 1.1's chase-at-rest fixture
+    // with 0xFFFF_FFFF, which now includes EE_CAP_OBSERVATION_CUES. Nobody ever observes
+    // the agent, so it stalks the visible contact instead of advancing on it.
+    var ctx = context(0xEE_0000_0000_0001, 0xFFFF_FFFF, 64);
+    var ag = agent(0xEE_0000_0000_0001);
+    var mind = freshMind();
+    var digest: u64 = 0;
+    var stalks: u32 = 0;
+    var t: u64 = 0;
+    while (t < 10_000) : (t += 1) {
+        const snap = chaseSnapshot(t, (t % 100) < 30);
+        var res = kernel.tickMind(&ctx, &snap, &ag, &mind);
+        kernel.degradeForCapabilities(&ctx, &res.intent);
+        mind.arousal = 0;
+        mind.fear = 0;
+        mind.grievance = 0;
+        const i = res.intent;
+        if (i.action == abi.ACTION_TAKE_COVER) stalks += 1;
+        digest = digest *% 1099511628211 +% i.action;
+        digest = digest *% 1099511628211 +% i.target_id;
+        digest = digest *% 1099511628211 +% @as(u64, @bitCast(@as(i64, i.move_x)));
+        digest = digest *% 1099511628211 +% i.flags;
+    }
+    std.debug.print("MODEL all-bits chase: digest={d} stalks={d}\n", .{ digest, stalks });
+    try std.testing.expect(stalks > 0);
+    try std.testing.expectEqual(@as(u64, 421035655961441872), digest);
+}
+
+test "MODEL: without the capability no exposure bit is read or written, even if set" {
+    // A host that wrote garbage into ee_agent.flags bits 4..15 and declared nothing: the
+    // kernel leaves those bits alone and reports no exposure.
+    var ctx = context(1, MODEL_CAPS_NO_CUES, 64);
+    var ag = agent(1);
+    ag.flags = abi.AGENT_FLAG_EXPOSED | abi.AGENT_EXPOSURE_MASK;
+    var mind = freshMind();
+    var t: u64 = 0;
+    while (t < 50) : (t += 1) {
+        var snap = modelSnapshot(.caught, t, 100000);
+        snap.contact0.flags = @intCast(abi.CONTACT_FLAG_OBSERVES);
+        const res = kernel.tickMind(&ctx, &snap, &ag, &mind);
+        try std.testing.expectEqual(@as(u8, 0), res.model.exposure);
+        try std.testing.expectEqual(@as(u8, 0), res.model.exposure_cause);
+        try std.testing.expect(res.trace.tells & abi.TELL_CAUGHT == 0);
+        try std.testing.expectEqual(abi.AGENT_FLAG_EXPOSED | abi.AGENT_EXPOSURE_MASK, ag.flags & (abi.AGENT_FLAG_EXPOSED | abi.AGENT_EXPOSURE_MASK));
+    }
+}
+
+test "MODEL: the lifetime is bounded, even from garbage, and a mode write cannot touch it" {
+    var e = kernel.readExposure(&.{ .rng_state = 0, .tick_last = 0, .memory_x = 0, .memory_y = 0, .memory_age = 0, .cached_action = 0, .cached_target = 0, .budget_used = 0, .degraded_ticks = 0, .flags = 0xFFFF_FFFF });
+    try std.testing.expect(e.exposed);
+    try std.testing.expect(e.left <= 90);
+    var quiet: u32 = 0;
+    while (true) {
+        const st = kernel.stepExposure(e, false, false);
+        if (!st.exposed) {
+            try std.testing.expectEqual(@as(u8, @intCast(abi.EXPOSURE_CAUSE_EXPIRY)), st.cause);
+            break;
+        }
+        try std.testing.expectEqual(@as(u8, @intCast(abi.EXPOSURE_CAUSE_NONE)), st.cause);
+        quiet += 1;
+        e = .{ .exposed = st.exposed, .left = st.left };
+    }
+    try std.testing.expectEqual(@as(u32, 90), quiet);
+    var ag = agent(1);
+    ag.flags = abi.AGENT_FLAG_EXPOSED | (17 << 8);
+    kernel.setMode(&ag, abi.AGENT_MODE_STALK);
+    kernel.setMode(&ag, abi.AGENT_MODE_INVESTIGATE);
+    try std.testing.expectEqual(@as(u8, 17), kernel.readExposure(&ag).left);
+    try std.testing.expect(kernel.readExposure(&ag).exposed);
+}

@@ -56,10 +56,16 @@ ptrBytes Windows64 = 8
 --------------------------------------------------------------------------------
 
 ||| The C-level types the ABI is built from. Sizes and alignments are the
-||| System V / Windows x86-64 values for the fixed-width types plus the two
+||| System V / Windows x86-64 values for the fixed-width types plus the
 ||| composite types this ABI defines.
+|||
+||| `CMindTrace` (ABI 1.2, ADR-0014) is `ee_mind_trace` used as a FIELD: the first
+||| member of `ee_model_trace`, so the 1.1 record is a prefix of the 1.2 one by C's own
+||| layout rules, and a host passes `&model.mind` where `ee_tick_mind` takes an
+||| `ee_mind_trace *`. Its size is `Abi.Layout.mindTraceSize` (32) and its alignment
+||| that of its `tick` field (8).
 public export
-data CType = U8 | U16 | U32 | U64 | I32 | I64 | Fx | CVersion | CContact
+data CType = U8 | U16 | U32 | U64 | I32 | I64 | Fx | CVersion | CContact | CMindTrace
 
 public export
 sizeOf : CType -> Nat
@@ -72,6 +78,7 @@ sizeOf I64 = 8
 sizeOf Fx = 4
 sizeOf CVersion = 8
 sizeOf CContact = 16
+sizeOf CMindTrace = 32
 
 public export
 alignOf : CType -> Nat
@@ -84,6 +91,7 @@ alignOf I64 = 8
 alignOf Fx = 4
 alignOf CVersion = 2
 alignOf CContact = 4
+alignOf CMindTrace = 8
 
 --------------------------------------------------------------------------------
 -- Fixed point
@@ -122,9 +130,22 @@ record Version where
 
 ||| The ABI version this kernel implements. Bumping `major` is a breaking change
 ||| and requires a new ADR; `minor` is additive (ADR-0005).
+|||
+||| 1.1 (ADR-0013) is additive: two new structs (`ee_mind`, `ee_mind_trace`), one
+||| new entrance (`ee_tick_mind`), and bits the freeze left undefined in
+||| `ee_intent.flags` and `ee_contact.flags`. No existing field changed meaning, size
+||| or offset, `EE_ABI_FINGERPRINT` is still computed over the seven 1.0 structs
+||| only (see `frozenStructs`), and `ee_tick` is the same function it was at 1.0.
+|||
+||| 1.2 (ADR-0014) is additive in the same way: one new capability
+||| (`EE_CAP_OBSERVATION_CUES`), one new caller-owned struct (`ee_model_trace`, whose
+||| first member IS the 1.1 `ee_mind_trace`), and bits and codes that 1.1 left
+||| undefined (`ee_contact.flags` bit 1, `ee_agent.flags` bits 4 and 8..15, mode code 5,
+||| `ee_intent.flags` bit 7, `ee_mind_trace.tells` bit 3). No new entrance: the
+||| struct_size the host writes into the trace says which record it passed.
 public export
 abiVersion : Version
-abiVersion = MkVersion 1 0 0
+abiVersion = MkVersion 1 2 0
 
 public export
 data Handshake
@@ -204,6 +225,7 @@ data Capability
   | CapSoundEvents
   | CapVehicleBoarding
   | CapTerrainHeight
+  | CapObservationCues
 
 ||| Bit index of each capability in the u32 mask.
 public export
@@ -218,6 +240,7 @@ capBit CapDamageEvents = 6
 capBit CapSoundEvents = 7
 capBit CapVehicleBoarding = 8
 capBit CapTerrainHeight = 9
+capBit CapObservationCues = 10
 
 ||| Every capability fits in the 32-bit mask, proved per constructor.
 ||| (One case per constructor: a new capability added without checking this fails
@@ -234,6 +257,7 @@ capBitFits CapDamageEvents = Oh
 capBitFits CapSoundEvents = Oh
 capBitFits CapVehicleBoarding = Oh
 capBitFits CapTerrainHeight = Oh
+capBitFits CapObservationCues = Oh
 
 --------------------------------------------------------------------------------
 -- Actions
@@ -377,6 +401,88 @@ contextFields =
   , ("degraded_ticks", U64)
   ]
 
+||| ABI 1.1 (ADR-0013): the per-agent MIND state, caller-owned, one per agent, passed
+||| to `ee_tick_mind` beside the 1.0 `ee_agent`. The host zeroes it and sets
+||| `struct_size`; the kernel never allocates it and keeps nothing between calls
+||| (ADR-0009 decision 6 applies unchanged: no hidden state).
+|||
+||| The three reservoirs are Q16.16 fractions in [0, 65536]. `seen_ids_lo`/`_hi` pack
+||| the ids of the contacts visible on the previous tick (four u16 per word), so a
+||| contact can be recognised as NEW without the kernel keeping a list of its own.
+||| The grudge slot (`grudge_*`) is a second memory, written ONLY by perception of the
+||| contact that harmed the agent — affect decides how long it is attended to, never
+||| what it says (ADR-0013 §2).
+public export
+mindFields : List (String, CType)
+mindFields =
+  [ ("struct_size", U32)
+  , ("arousal", U32)
+  , ("seen_ids_lo", U64)
+  , ("seen_ids_hi", U64)
+  , ("fear", U32)
+  , ("grievance", U32)
+  , ("last_health", Fx)
+  , ("grudge_x", Fx)
+  , ("grudge_y", Fx)
+  , ("grudge_age", U32)
+  , ("grudge_id", U16)
+  , ("seen_count", U16)
+  , ("token", U8)
+  , ("hesitate_left", U8)
+  , ("flags", U8)
+  , ("reserved0", U8)
+  ]
+
+||| ABI 1.1 (ADR-0013): one record per agent per tick, written by `ee_tick_mind` when
+||| the host passes one. It is the kernel's half of `enaction-mind-trace/1`: the
+||| affect TOKEN and an attention MASS (never a reservoir value), the RANKING of the
+||| mode candidates (an order, never a score), the incumbent and selected modes, the
+||| cause of a token change, and the tells. Commitment override is deliberately NOT a
+||| field: a reader derives it from `ranking`, `incumbent` and `selected`.
+|||
+||| `ranking` packs mode codes four bits each, rank 0 in the low nibble;
+||| `ranking_count` says how many nibbles are meaningful.
+public export
+mindTraceFields : List (String, CType)
+mindTraceFields =
+  [ ("struct_size", U32)
+  , ("target_id", U32)
+  , ("tick", U64)
+  , ("ranking", U32)
+  , ("attention", U16)
+  , ("cause_contact", U16)
+  , ("ranking_count", U8)
+  , ("selected", U8)
+  , ("incumbent", U8)
+  , ("token", U8)
+  , ("token_prev", U8)
+  , ("cause", U8)
+  , ("tells", U8)
+  , ("reserved0", U8)
+  ]
+
+||| ABI 1.2 (ADR-0014): the 1.1 trace record, then the agent's MODEL of its target's
+||| knowledge — exposure, "T knows where I am". The first member is the whole 1.1 record,
+||| so a 1.1 reader of the first 32 bytes reads exactly what it always read.
+|||
+||| `exposure` is the belief as the tick CLOSED (0 or 1), `exposure_prev` as it opened,
+||| `exposure_cause` an `EE_EXPOSURE_CAUSE_*` code that is NONE exactly when the two are
+||| equal, and `exposure_contact` the contact behind that cause (the observer for a cue,
+||| the struck target for an own attack, 0 for expiry and for no change). The lifetime
+||| counter that keeps the belief alive is NOT here: it is belief bookkeeping, held in
+||| `ee_agent.flags`, and the trace carries the belief and its causes, not its clock.
+public export
+modelTraceFields : List (String, CType)
+modelTraceFields =
+  [ ("mind", CMindTrace)
+  , ("exposure_contact", U16)
+  , ("exposure", U8)
+  , ("exposure_prev", U8)
+  , ("exposure_cause", U8)
+  , ("reserved0", U8)
+  , ("reserved1", U16)
+  ]
+
 --------------------------------------------------------------------------------
 -- The proven literal size lists
 --------------------------------------------------------------------------------
@@ -502,6 +608,220 @@ memoryTtl : Nat
 memoryTtl = 36
 
 --------------------------------------------------------------------------------
+-- ABI 1.1: the mind (ADR-0013) — wire constants only
+--------------------------------------------------------------------------------
+-- The NAMES a host needs: bits it reads, codes it decodes. The constants that make
+-- the mind behave (leak shifts, thresholds, gains) are policy, not ABI, and live in
+-- `Abi.Affect` and the kernel only — the same split ADR-0010 §3 made for the weights.
+
+||| `ee_contact.flags` bit 0: the host attributes this tick's damage to this contact.
+||| The freeze left every bit of `ee_contact.flags` undefined; defining one is
+||| additive (ADR-0009 precedent). Read ONLY by `ee_tick_mind`, and only when the host
+||| declared `EE_CAP_DAMAGE_EVENTS`; `ee_tick` never reads it.
+public export
+contactFlagDamageSource : Nat
+contactFlagDamageSource = 1
+
+||| The bodily tells, as `ee_intent.flags` bits 4..6 (bits 0..3 are 1.0's). Set only
+||| by `ee_tick_mind`; `ee_tick` never sets them, so a 1.0 host never sees them.
+public export
+intentFlagStartle : Nat
+intentFlagStartle = 16
+
+public export
+intentFlagHesitate : Nat
+intentFlagHesitate = 32
+
+public export
+intentFlagFixate : Nat
+intentFlagFixate = 64
+
+||| The same tells as `ee_mind_trace.tells` bits: the intent bit shifted down by four.
+public export
+tellStartle : Nat
+tellStartle = 1
+
+public export
+tellHesitate : Nat
+tellHesitate = 2
+
+public export
+tellFixate : Nat
+tellFixate = 4
+
+||| `ee_mind.flags` bits.
+public export
+mindFlagPrimed : Nat
+mindFlagPrimed = 1
+
+public export
+mindFlagGrudgeLead : Nat
+mindFlagGrudgeLead = 2
+
+public export
+mindFlagHesitated : Nat
+mindFlagHesitated = 4
+
+||| The affect-token vocabulary, in declaration order — which is also the tie-break
+||| order (`enaction-mind-trace/1` "affect_tokens": calm, wary, afraid, angry).
+public export
+affectCalm : Nat
+affectCalm = 0
+
+public export
+affectWary : Nat
+affectWary = 1
+
+public export
+affectAfraid : Nat
+affectAfraid = 2
+
+public export
+affectAngry : Nat
+affectAngry = 3
+
+||| Why a token changed: which INPUT caused it. `NONE` appears exactly when the token
+||| did not change (`Abi.Affect.tokenChangeHasCause`).
+public export
+causeNone : Nat
+causeNone = 0
+
+public export
+causeCloseContact : Nat
+causeCloseContact = 1
+
+public export
+causeDamage : Nat
+causeDamage = 2
+
+public export
+causeContradiction : Nat
+causeContradiction = 3
+
+public export
+causeLowHealth : Nat
+causeLowHealth = 4
+
+public export
+causeThreats : Nat
+causeThreats = 5
+
+public export
+causeNoAmmo : Nat
+causeNoAmmo = 6
+
+public export
+causeAttributedDamage : Nat
+causeAttributedDamage = 7
+
+public export
+causeDecay : Nat
+causeDecay = 8
+
+||| Full scale of an attention mass (`enaction` ADR-0016: units of 1/10 000).
+public export
+massFull : Nat
+massFull = 10000
+
+--------------------------------------------------------------------------------
+-- ABI 1.2: the model of the target's knowledge (ADR-0014) — wire constants only
+--------------------------------------------------------------------------------
+-- As for the mind: the NAMES a host needs. The lifetime, the strike range, the stalk
+-- weight and its speed are policy and live in `Abi.Exposure` and the kernel only.
+
+||| `ee_contact.flags` bit 1: THIS CONTACT OBSERVES THE AGENT on this tick — the host's
+||| own rule (line of sight and facing, for example). Read only by `ee_tick_mind`, and
+||| only when the host declared `EE_CAP_OBSERVATION_CUES`; ignored otherwise.
+public export
+contactFlagObserves : Nat
+contactFlagObserves = 2
+
+||| `ee_agent.flags` bit 4: the agent believes it is exposed — the belief as the last
+||| `ee_tick_mind` closed. Exposure is a BELIEF, so it lives beside the memory (bit 0),
+||| not with the affect in `ee_mind`. Written only under `EE_CAP_OBSERVATION_CUES`.
+public export
+agentFlagExposed : Nat
+agentFlagExposed = 16
+
+||| `ee_agent.flags` bits 8..15: ticks the exposure belief still has to live without a
+||| new cue. A COUNTER, not a leak: a floored leak never drains (ADR-0013 §3).
+public export
+agentExposureShift : Nat
+agentExposureShift = 8
+
+public export
+agentExposureMask : Nat
+agentExposureMask = 65280
+
+||| Mode code 5: STALK, in the mode field (bits 1..3) that 1.0 sized for eight codes and
+||| filled with five. Only `ee_tick_mind` under `EE_CAP_OBSERVATION_CUES` enters it.
+public export
+agentModeStalk : Nat
+agentModeStalk = 5
+
+||| `ee_intent.flags` bit 7 and `ee_mind_trace.tells` bit 3: CAUGHT — the cue arrived
+||| while the agent stalked. The body froze for this tick.
+public export
+intentFlagCaught : Nat
+intentFlagCaught = 128
+
+public export
+tellCaught : Nat
+tellCaught = 8
+
+||| Why exposure changed: `ee_model_trace.exposure_cause`. NONE exactly when it did not.
+public export
+exposureCauseNone : Nat
+exposureCauseNone = 0
+
+public export
+exposureCauseCue : Nat
+exposureCauseCue = 1
+
+public export
+exposureCauseOwnAttack : Nat
+exposureCauseOwnAttack = 2
+
+public export
+exposureCauseExpiry : Nat
+exposureCauseExpiry = 3
+
+||| The new agent bits sit above the mode field (mask 14) and below the counter (256),
+||| and the counter is exactly bits 8..15, so no 1.2 write can touch the memory flag or
+||| the mode, and the mode write (`setMode`, which masks 14) cannot touch exposure.
+export
+exposureBitsClearOfTheFrozenBits :
+  ( So (Abi.Types.agentModeMask < Abi.Types.agentFlagExposed)
+  , So (Abi.Types.agentFlagExposed < 256)
+  , Abi.Types.agentExposureMask = 255 * 256 )
+exposureBitsClearOfTheFrozenBits = (Oh, Oh, Refl)
+
+||| Stalk's code fits the mode field: 5 shifted by one is 10, inside the mask 14.
+export
+stalkFitsTheModeField : So (Abi.Types.agentModeStalk * 2 <= Abi.Types.agentModeMask)
+stalkFitsTheModeField = Oh
+
+||| CAUGHT keeps the tells rule: the intent bit is the trace bit shifted up by four, and
+||| it is above every 1.0 and 1.1 intent bit (the highest of which is 64).
+export
+caughtIsTheTraceTellShifted :
+  ( Abi.Types.intentFlagCaught = Abi.Types.tellCaught * 16
+  , So (Abi.Types.intentFlagFixate < Abi.Types.intentFlagCaught) )
+caughtIsTheTraceTellShifted = (Refl, Oh)
+
+||| The tells sit above every 1.0 intent bit: the lowest tell (16) is above the
+||| highest 1.0 bit (8), so no tell can be mistaken for a 1.0 flag.
+export
+tellsAboveTheFrozenBits : So (8 < 16)
+tellsAboveTheFrozenBits = Oh
+
+export
+intentTellsAreTheTraceTellsShifted :
+  ( Abi.Types.intentFlagStartle, Abi.Types.intentFlagHesitate, Abi.Types.intentFlagFixate )
+  = ( Abi.Types.tellStartle * 16, Abi.Types.tellHesitate * 16, Abi.Types.tellFixate * 16 )
+intentTellsAreTheTraceTellsShifted = Refl
+
+--------------------------------------------------------------------------------
 -- Total name maps and enumerations
 --------------------------------------------------------------------------------
 -- Each of these PATTERN MATCHES ON EVERY CONSTRUCTOR of its type. That is the
@@ -521,6 +841,7 @@ capName CapDamageEvents = "DAMAGE_EVENTS"
 capName CapSoundEvents = "SOUND_EVENTS"
 capName CapVehicleBoarding = "VEHICLE_BOARDING"
 capName CapTerrainHeight = "TERRAIN_HEIGHT"
+capName CapObservationCues = "OBSERVATION_CUES"
 
 public export
 statusName : Status -> String
@@ -549,7 +870,7 @@ allCapabilities : List Capability
 allCapabilities =
   [ CapNavmesh, CapLineOfSight, CapRaycast, CapWaypointGraph, CapSpawnRights
   , CapAnimationHooks, CapDamageEvents, CapSoundEvents, CapVehicleBoarding
-  , CapTerrainHeight ]
+  , CapTerrainHeight, CapObservationCues ]
 
 public export
 allStatuses : List Status
@@ -575,9 +896,13 @@ record Struct where
   sTag : String
   sFields : List (String, CType)
 
+||| The seven structs frozen at ABI 1.0. `EE_ABI_FINGERPRINT` is computed over THESE
+||| and nothing else, because a 1.0 host compiled `EE_ABI_FINGERPRINT` into its
+||| binary and `ee_init` compares against it: a fingerprint that grew to cover the
+||| 1.1 structs would refuse every 1.0 host, which is the opposite of additive.
 public export
-allStructs : List Struct
-allStructs =
+frozenStructs : List Struct
+frozenStructs =
   [ MkStruct "ee_version" versionFields
   , MkStruct "ee_init_desc" initDescFields
   , MkStruct "ee_contact" contactFields
@@ -586,6 +911,29 @@ allStructs =
   , MkStruct "ee_intent" intentFields
   , MkStruct "ee_context" contextFields
   ]
+
+||| The structs ABI 1.1 adds (ADR-0013). They carry their own fingerprint,
+||| `EE_MIND_FINGERPRINT`, and each carries `struct_size`, which `ee_tick_mind` checks
+||| on every call.
+public export
+mindStructs : List Struct
+mindStructs =
+  [ MkStruct "ee_mind" mindFields
+  , MkStruct "ee_mind_trace" mindTraceFields
+  ]
+
+||| The struct ABI 1.2 adds (ADR-0014), with its own fingerprint,
+||| `EE_MODEL_FINGERPRINT`. Kept out of `mindStructs` for the reason `frozenStructs`
+||| is kept out of everything: a 1.1 host compiled `EE_MIND_FINGERPRINT`, and the
+||| number must not move under it.
+public export
+modelStructs : List Struct
+modelStructs = [ MkStruct "ee_model_trace" modelTraceFields ]
+
+||| Every struct the header emits, oldest first, in emission order.
+public export
+allStructs : List Struct
+allStructs = frozenStructs ++ mindStructs ++ modelStructs
 
 ||| The literal size list that `Abi.Layout` proves theorems about, paired with
 ||| the same struct, so `Abi.Gen` can cross-check named fields against proven
@@ -600,4 +948,7 @@ provenSizeLists =
   , [8, 8, 4, 4, 4, 4, 4, 4, 4, 4]
   , [4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4]
   , [4, 4, 4, 4, 4, 4, 8, 8, 8, 8, 8, 8]
+  , [4, 4, 8, 8, 4, 4, 4, 4, 4, 4, 2, 2, 1, 1, 1, 1]
+  , [4, 4, 8, 4, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1]
+  , [32, 2, 1, 1, 1, 1, 2]
   ]

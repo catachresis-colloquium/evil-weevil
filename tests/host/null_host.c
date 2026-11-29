@@ -292,6 +292,530 @@ static uint64_t run_flap_trace(uint64_t seed, ee_context *ctx_out,
     return digest;
 }
 
+/* ── ABI 1.1: the mind (ADR-0013) ─────────────────────────────────────────────
+ *
+ * The same four fixtures as src/interface/ffi/test/null_host.zig, through the
+ * exported ee_tick_mind, with the same digest. Commitment override is DERIVED here
+ * from the trace's ranking, incumbent and selected mode — the kernel does not
+ * assert it, exactly as enaction-mind-trace/1 requires of a reader. */
+
+enum mind_fixture { GRUDGE, FLINCH, FLINCH_CONTROL };
+
+static ee_contact mind_contact(uint16_t id, uint16_t flags, uint16_t c, uint16_t sn,
+                               ee_fx distance, ee_fx threat)
+{
+    ee_contact k;
+    memset(&k, 0, sizeof k);
+    k.id = id;
+    k.flags = flags;
+    k.bearing_cos = c;
+    k.bearing_sin = sn;
+    k.distance = distance;
+    k.threat = threat;
+    return k;
+}
+
+/* "The grudge": A (id 21) at 100000 hits the agent on ticks 10..12 and leaves at 13;
+ * B (id 22) appears at 40000 — nearer, in attack range, a lower threat — at tick 20. */
+static ee_snapshot make_grudge_snapshot(uint64_t t)
+{
+    ee_snapshot s = make_snapshot(t);
+    s.health = t < 10u ? EE_FX_ONE : t == 10u ? 57344 : t == 11u ? 49152 : 40960;
+    s.ammo = (ee_fx)(3 * EE_FX_ONE);
+    memset(&s.contact0, 0, sizeof s.contact0);
+    memset(&s.contact1, 0, sizeof s.contact1);
+    uint16_t n = 0;
+    if (t < 13u) {
+        const uint16_t fl = (t >= 10u && t <= 12u) ? (uint16_t)EE_CONTACT_FLAG_DAMAGE_SOURCE : 0u;
+        s.contact0 = mind_contact(21, fl, 16384, 8192, 100000, EE_FX_ONE / 2);
+        n++;
+    }
+    if (t >= 20u) {
+        ee_contact b = mind_contact(22, 0, 8192, 16384, 40000, EE_FX_ONE / 8);
+        if (n == 0) s.contact0 = b; else s.contact1 = b;
+        n++;
+    }
+    s.contact_count = n;
+    return s;
+}
+
+/* "The flinch": C (id 31) visible on ticks 10..19 at `distance`; 40000 is a surprise
+ * at close range, the control's 98304 is not. */
+static ee_snapshot make_flinch_snapshot(uint64_t t, ee_fx distance)
+{
+    ee_snapshot s = make_snapshot(t);
+    s.health = EE_FX_ONE;
+    s.ammo = (ee_fx)(3 * EE_FX_ONE);
+    memset(&s.contact0, 0, sizeof s.contact0);
+    memset(&s.contact1, 0, sizeof s.contact1);
+    memset(&s.contact2, 0, sizeof s.contact2);
+    memset(&s.contact3, 0, sizeof s.contact3);
+    s.contact_count = 0;
+    if (t >= 10u && t < 20u) {
+        s.contact0 = mind_contact(31, 0, 16384, 8192, distance, EE_FX_ONE / 2);
+        s.contact_count = 1;
+    }
+    return s;
+}
+
+struct mind_run {
+    uint64_t digest;
+    unsigned overrides, unexplained, uncaused, startles, hesitates, fixates, over_mass;
+    unsigned investigate;
+    uint32_t max_grievance;
+};
+
+static struct mind_run run_mind(enum mind_fixture fx, uint32_t caps, uint64_t ticks)
+{
+    struct mind_run r;
+    memset(&r, 0, sizeof r);
+
+    ee_init_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.struct_size = (uint32_t)sizeof desc;
+    desc.abi_major = EE_ABI_MAJOR;
+    desc.abi_minor = EE_ABI_MINOR;
+    desc.capabilities = caps;
+    desc.max_agents = 1;
+    desc.rng_seed = 0xEE0000000000001ULL;
+    desc.abi_fingerprint = EE_ABI_FINGERPRINT;
+    ee_context ctx;
+    memset(&ctx, 0, sizeof ctx);
+    if (ee_init(&desc, &ctx) != EE_STATUS_OK) {
+        failures++;
+        return r;
+    }
+    check(ee_mind_fingerprint() == EE_MIND_FINGERPRINT, "the exported mind fingerprint matches the header");
+
+    ee_agent agent;
+    memset(&agent, 0, sizeof agent);
+    agent.rng_state = 0xEE0000000000001ULL;
+    ee_mind mind;
+    memset(&mind, 0, sizeof mind);
+    mind.struct_size = (uint32_t)sizeof mind;
+
+    for (uint64_t t = 0; t < ticks; ++t) {
+        ee_snapshot snap = fx == GRUDGE ? make_grudge_snapshot(t)
+                         : fx == FLINCH ? make_flinch_snapshot(t, 40000)
+                                        : make_flinch_snapshot(t, 98304);
+        ee_intent i;
+        ee_mind_trace tr;
+        memset(&i, 0, sizeof i);
+        memset(&tr, 0, sizeof tr);
+        tr.struct_size = (uint32_t)sizeof tr;
+        if (ee_tick_mind(&ctx, &snap, &agent, &mind, &i, &tr) != EE_STATUS_OK) {
+            failures++;
+            break;
+        }
+        const uint32_t first = tr.ranking & 0xFu;
+        if (tr.selected == tr.incumbent && tr.selected != first) r.overrides++;
+        if (tr.selected != first && tr.selected != tr.incumbent) r.unexplained++;
+        if ((tr.token != tr.token_prev) != (tr.cause != EE_CAUSE_NONE)) r.uncaused++;
+        if (tr.attention > EE_MASS_FULL) r.over_mass++;
+        if (tr.tells & EE_TELL_STARTLE) r.startles++;
+        if (tr.tells & EE_TELL_HESITATE) r.hesitates++;
+        if (tr.tells & EE_TELL_FIXATE) r.fixates++;
+        if (((i.flags >> 4) & 0x7u) != tr.tells) failures++;
+        if (i.action == EE_ACTION_INVESTIGATE) r.investigate++;
+        if (mind.grievance > r.max_grievance) r.max_grievance = mind.grievance;
+
+        r.digest = r.digest * 1099511628211ULL + i.action;
+        r.digest = r.digest * 1099511628211ULL + i.target_id;
+        r.digest = r.digest * 1099511628211ULL + (uint64_t)(int64_t)i.move_x;
+        r.digest = r.digest * 1099511628211ULL + (uint64_t)(int64_t)i.look_x;
+        r.digest = r.digest * 1099511628211ULL + i.flags;
+        r.digest = r.digest * 1099511628211ULL + tr.ranking;
+        r.digest = r.digest * 1099511628211ULL + tr.ranking_count;
+        r.digest = r.digest * 1099511628211ULL + tr.selected;
+        r.digest = r.digest * 1099511628211ULL + tr.incumbent;
+        r.digest = r.digest * 1099511628211ULL + tr.token;
+        r.digest = r.digest * 1099511628211ULL + tr.cause;
+        r.digest = r.digest * 1099511628211ULL + tr.cause_contact;
+        r.digest = r.digest * 1099511628211ULL + tr.attention;
+        r.digest = r.digest * 1099511628211ULL + tr.tells;
+    }
+    return r;
+}
+
+static void print_mind(const char *name, const struct mind_run *r)
+{
+    printf("  mind %-15s digest %llu (overrides=%u startles=%u hesitates=%u fixates=%u investigate=%u max_grievance=%u)\n",
+           name, (unsigned long long)r->digest, r->overrides, r->startles, r->hesitates,
+           r->fixates, r->investigate, (unsigned)r->max_grievance);
+}
+
+/* "The frightened duel": the 1.0 wounded duel (pinned under ee_tick at
+ * 5191914376283395890) through ee_tick_mind. Low health fills fear; fear raises evade
+ * AND widens the wound threshold, so the agent flees and keeps fleeing. MEASURED with
+ * the bonus alone: 75 switches in 100 ticks. With the widening: zero. */
+struct duel_run { uint64_t digest; unsigned flee, switches, unexplained, uncaused; };
+
+static struct duel_run run_frightened_duel(void)
+{
+    struct duel_run r;
+    memset(&r, 0, sizeof r);
+    ee_init_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.struct_size = (uint32_t)sizeof desc;
+    desc.abi_major = EE_ABI_MAJOR;
+    desc.abi_minor = EE_ABI_MINOR;
+    desc.capabilities = EE_CAP_NAVMESH | EE_CAP_LINE_OF_SIGHT | EE_CAP_DAMAGE_EVENTS;
+    desc.max_agents = 1;
+    desc.rng_seed = 0xEE0000000000001ULL;
+    desc.abi_fingerprint = EE_ABI_FINGERPRINT;
+    ee_context ctx;
+    memset(&ctx, 0, sizeof ctx);
+    if (ee_init(&desc, &ctx) != EE_STATUS_OK) {
+        failures++;
+        return r;
+    }
+    ee_agent agent;
+    memset(&agent, 0, sizeof agent);
+    agent.rng_state = 0xEE0000000000001ULL;
+    ee_mind mind;
+    memset(&mind, 0, sizeof mind);
+    mind.struct_size = (uint32_t)sizeof mind;
+    uint32_t prev = 0;
+    for (uint64_t t = 0; t < 100u; ++t) {
+        ee_snapshot snap = make_flap_snapshot(t);
+        ee_intent i;
+        ee_mind_trace tr;
+        memset(&tr, 0, sizeof tr);
+        tr.struct_size = (uint32_t)sizeof tr;
+        if (ee_tick_mind(&ctx, &snap, &agent, &mind, &i, &tr) != EE_STATUS_OK) {
+            failures++;
+            break;
+        }
+        if (i.action == EE_ACTION_FLEE) r.flee++;
+        if (t > 0 && prev != i.action) r.switches++;
+        prev = i.action;
+        const uint32_t first = tr.ranking & 0xFu;
+        if (tr.selected != first && tr.selected != tr.incumbent) r.unexplained++;
+        if ((tr.token != tr.token_prev) != (tr.cause != EE_CAUSE_NONE)) r.uncaused++;
+        r.digest = r.digest * 1099511628211ULL + i.action;
+        r.digest = r.digest * 1099511628211ULL + i.target_id;
+        r.digest = r.digest * 1099511628211ULL + (uint64_t)(int64_t)i.move_x;
+        r.digest = r.digest * 1099511628211ULL + i.flags;
+        r.digest = r.digest * 1099511628211ULL + tr.ranking;
+        r.digest = r.digest * 1099511628211ULL + tr.selected;
+        r.digest = r.digest * 1099511628211ULL + tr.incumbent;
+        r.digest = r.digest * 1099511628211ULL + tr.token;
+        r.digest = r.digest * 1099511628211ULL + tr.cause;
+        r.digest = r.digest * 1099511628211ULL + tr.attention;
+    }
+    return r;
+}
+
+/* "The crowd" — the fixture that exercises fear (see null_host.zig for the phases):
+ * X (id 41) at 100000 until tick 90 and at 40000 after; health 1.0, then 0.1875 from
+ * 10, 1.0 from 80, 0.244 from 120; three more contacts at 150000 from tick 30; an
+ * empty magazine on 100..109. */
+static ee_snapshot make_crowd_snapshot(uint64_t t)
+{
+    ee_snapshot s = make_snapshot(t);
+    s.health = t < 10u ? EE_FX_ONE : t < 80u ? 12288 : t < 120u ? EE_FX_ONE : 16000;
+    s.ammo = (t >= 100u && t < 110u) ? 0 : (ee_fx)(3 * EE_FX_ONE);
+    memset(&s.contact0, 0, sizeof s.contact0);
+    memset(&s.contact1, 0, sizeof s.contact1);
+    memset(&s.contact2, 0, sizeof s.contact2);
+    memset(&s.contact3, 0, sizeof s.contact3);
+    s.contact0 = mind_contact(41, 0, 16384, 8192, t < 90u ? 100000 : 40000, EE_FX_ONE / 2);
+    s.contact_count = 1;
+    if (t >= 30u) {
+        s.contact1 = mind_contact(42, 0, 8192, 8192, 150000, EE_FX_ONE / 2);
+        s.contact2 = mind_contact(43, 0, 4096, 16384, 150000, EE_FX_ONE / 2);
+        s.contact3 = mind_contact(44, 0, 16384, 4096, 150000, EE_FX_ONE / 2);
+        s.contact_count = 4;
+    }
+    return s;
+}
+
+struct crowd_run { uint64_t digest; unsigned hesitates, reload, attacks_90_119, switches_after_120;
+                   int first_flee, first_flee_after_120; uint32_t fear_at_119; unsigned unexplained, uncaused; };
+
+static struct crowd_run run_crowd(void)
+{
+    struct crowd_run r;
+    memset(&r, 0, sizeof r);
+    r.first_flee = -1;
+    r.first_flee_after_120 = -1;
+    ee_init_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.struct_size = (uint32_t)sizeof desc;
+    desc.abi_major = EE_ABI_MAJOR;
+    desc.abi_minor = EE_ABI_MINOR;
+    desc.capabilities = EE_CAP_NAVMESH | EE_CAP_LINE_OF_SIGHT | EE_CAP_DAMAGE_EVENTS;
+    desc.max_agents = 1;
+    desc.rng_seed = 0xEE0000000000001ULL;
+    desc.abi_fingerprint = EE_ABI_FINGERPRINT;
+    ee_context ctx;
+    memset(&ctx, 0, sizeof ctx);
+    if (ee_init(&desc, &ctx) != EE_STATUS_OK) {
+        failures++;
+        return r;
+    }
+    ee_agent agent;
+    memset(&agent, 0, sizeof agent);
+    agent.rng_state = 0xEE0000000000001ULL;
+    ee_mind mind;
+    memset(&mind, 0, sizeof mind);
+    mind.struct_size = (uint32_t)sizeof mind;
+    uint32_t prev = 0;
+    for (uint64_t t = 0; t < 200u; ++t) {
+        ee_snapshot snap = make_crowd_snapshot(t);
+        ee_intent i;
+        ee_mind_trace tr;
+        memset(&tr, 0, sizeof tr);
+        tr.struct_size = (uint32_t)sizeof tr;
+        if (ee_tick_mind(&ctx, &snap, &agent, &mind, &i, &tr) != EE_STATUS_OK) {
+            failures++;
+            break;
+        }
+        if (tr.tells & EE_TELL_HESITATE) r.hesitates++;
+        if (i.action == EE_ACTION_FLEE && r.first_flee < 0) r.first_flee = (int)t;
+        if (i.action == EE_ACTION_RELOAD) r.reload++;
+        if (t >= 90u && t < 120u && i.action == EE_ACTION_ATTACK) r.attacks_90_119++;
+        if (t == 119u) r.fear_at_119 = mind.fear;
+        if (t >= 120u && i.action == EE_ACTION_FLEE && r.first_flee_after_120 < 0) r.first_flee_after_120 = (int)t;
+        if (t > 120u && i.action != prev) r.switches_after_120++;
+        prev = i.action;
+        const uint32_t first = tr.ranking & 0xFu;
+        if (tr.selected != first && tr.selected != tr.incumbent) r.unexplained++;
+        if ((tr.token != tr.token_prev) != (tr.cause != EE_CAUSE_NONE)) r.uncaused++;
+        r.digest = r.digest * 1099511628211ULL + i.action;
+        r.digest = r.digest * 1099511628211ULL + i.target_id;
+        r.digest = r.digest * 1099511628211ULL + (uint64_t)(int64_t)i.move_x;
+        r.digest = r.digest * 1099511628211ULL + i.flags;
+        r.digest = r.digest * 1099511628211ULL + tr.ranking;
+        r.digest = r.digest * 1099511628211ULL + tr.selected;
+        r.digest = r.digest * 1099511628211ULL + tr.incumbent;
+        r.digest = r.digest * 1099511628211ULL + tr.token;
+        r.digest = r.digest * 1099511628211ULL + tr.cause;
+        r.digest = r.digest * 1099511628211ULL + tr.attention;
+    }
+    return r;
+}
+
+/* ── ABI 1.2: the model of the target's knowledge (ADR-0014) ─────────────────
+ *
+ * The same four fixtures as src/interface/ffi/test/null_host.zig, each with a control
+ * that withholds EE_CAP_OBSERVATION_CUES and changes nothing else, through the exported
+ * ee_tick_mind with a 1.2 record: `&model.mind`, `mind.struct_size = sizeof model`. */
+
+enum model_fixture { STALKER, CAUGHT, FALSE_EXPOSURE, AMBUSH };
+
+#define MODEL_CLOSE_STEP 2048
+#define MODEL_CAUGHT_TICK 100u
+#define MODEL_GLANCE_TICK 20u
+
+struct model_run {
+    uint64_t digest;
+    long first_engage, caught_tick, first_exposed, first_stalk_after_cue, expiry_tick;
+    ee_fx engage_distance;
+    unsigned caught, exposed_ticks, exposed_no_cue, stalk_selected, stalk_ranked;
+    unsigned stalk_after_cue, own_attack, max_rank, uncaused, unexplained, tells_mismatch;
+};
+
+static int model_cue_at(enum model_fixture fx, uint64_t t)
+{
+    return (fx == CAUGHT && t == MODEL_CAUGHT_TICK) || (fx == FALSE_EXPOSURE && t == MODEL_GLANCE_TICK);
+}
+
+static ee_snapshot make_model_snapshot(enum model_fixture fx, uint64_t t, ee_fx distance)
+{
+    ee_snapshot s;
+    memset(&s, 0, sizeof s);
+    s.tick = t;
+    s.agent_id = 7;
+    s.capability_mask = 0xFFFFFFFFu;
+    s.health = EE_FX_ONE;
+    s.ammo = (ee_fx)(3 * EE_FX_ONE);
+    if (fx != AMBUSH || t < 30u) {
+        const uint16_t fl = model_cue_at(fx, t) ? (uint16_t)EE_CONTACT_FLAG_OBSERVES : 0u;
+        s.contact0 = mind_contact(41, fl, 16384, 8192, distance, EE_FX_ONE / 2);
+        s.contact_count = 1;
+    }
+    return s;
+}
+
+#define FOLD(x) (r.digest = r.digest * 1099511628211ULL + (uint64_t)(x))
+
+static struct model_run run_model(enum model_fixture fx, uint32_t caps, uint64_t ticks)
+{
+    struct model_run r;
+    memset(&r, 0, sizeof r);
+    r.first_engage = r.caught_tick = r.first_exposed = r.first_stalk_after_cue = r.expiry_tick = -1;
+
+    ee_init_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.struct_size = (uint32_t)sizeof desc;
+    desc.abi_major = EE_ABI_MAJOR;
+    desc.abi_minor = EE_ABI_MINOR;
+    desc.capabilities = caps;
+    desc.max_agents = 1;
+    desc.rng_seed = 0xEE0000000000001ULL;
+    desc.abi_fingerprint = EE_ABI_FINGERPRINT;
+    ee_context ctx;
+    memset(&ctx, 0, sizeof ctx);
+    if (ee_init(&desc, &ctx) != EE_STATUS_OK) {
+        failures++;
+        return r;
+    }
+    check(ee_model_fingerprint() == EE_MODEL_FINGERPRINT, "the exported model fingerprint matches the header");
+
+    ee_agent agent;
+    memset(&agent, 0, sizeof agent);
+    agent.rng_state = 0xEE0000000000001ULL;
+    ee_mind mind;
+    memset(&mind, 0, sizeof mind);
+    mind.struct_size = (uint32_t)sizeof mind;
+
+    ee_fx distance = fx == AMBUSH ? 24576 : 196608;
+    long first_cue = -1;
+    for (uint64_t t = 0; t < ticks; ++t) {
+        const ee_snapshot snap = make_model_snapshot(fx, t, distance);
+        const int cue = model_cue_at(fx, t) && snap.contact_count > 0;
+        if (cue && first_cue < 0) first_cue = (long)t;
+        ee_intent i;
+        ee_model_trace m;
+        memset(&i, 0, sizeof i);
+        memset(&m, 0, sizeof m);
+        m.mind.struct_size = (uint32_t)sizeof m;
+        if (ee_tick_mind(&ctx, &snap, &agent, &mind, &i, &m.mind) != EE_STATUS_OK) {
+            failures++;
+            break;
+        }
+        if (m.mind.struct_size != sizeof m) failures++;
+        const ee_mind_trace *tr = &m.mind;
+
+        if (i.action == EE_ACTION_ATTACK && r.first_engage < 0) {
+            r.first_engage = (long)t;
+            r.engage_distance = distance;
+        }
+        if (tr->tells & EE_TELL_CAUGHT) {
+            r.caught++;
+            if (r.caught_tick < 0) r.caught_tick = (long)t;
+        }
+        if (m.exposure == 1u) {
+            r.exposed_ticks++;
+            if (r.first_exposed < 0) r.first_exposed = (long)t;
+            if (!cue) r.exposed_no_cue++;
+        }
+        if (tr->selected == EE_AGENT_MODE_STALK) {
+            r.stalk_selected++;
+            if (first_cue >= 0 && (long)t > first_cue) {
+                r.stalk_after_cue++;
+                if (r.first_stalk_after_cue < 0) r.first_stalk_after_cue = (long)t;
+            }
+        }
+        for (unsigned k = 0; k < tr->ranking_count; ++k)
+            if (((tr->ranking >> (4u * k)) & 0xFu) == EE_AGENT_MODE_STALK) r.stalk_ranked++;
+        if (tr->ranking_count > r.max_rank) r.max_rank = tr->ranking_count;
+        if (m.exposure_cause == EE_EXPOSURE_CAUSE_OWN_ATTACK) r.own_attack++;
+        if (m.exposure_cause == EE_EXPOSURE_CAUSE_EXPIRY && r.expiry_tick < 0) r.expiry_tick = (long)t;
+        if ((m.exposure != m.exposure_prev) != (m.exposure_cause != EE_EXPOSURE_CAUSE_NONE)) r.uncaused++;
+        const uint32_t first = tr->ranking & 0xFu;
+        if (tr->selected != first && tr->selected != tr->incumbent) r.unexplained++;
+        if (((i.flags >> 4) & 0xFu) != tr->tells) r.tells_mismatch++;
+
+        FOLD(i.action);
+        FOLD(i.target_id);
+        FOLD((int64_t)i.move_x);
+        FOLD((int64_t)i.move_y);
+        FOLD((int64_t)i.look_x);
+        FOLD((int64_t)i.speed);
+        FOLD(i.priority);
+        FOLD(i.flags);
+        FOLD(tr->ranking);
+        FOLD(tr->ranking_count);
+        FOLD(tr->selected);
+        FOLD(tr->incumbent);
+        FOLD(tr->token);
+        FOLD(tr->cause);
+        FOLD(tr->tells);
+        FOLD(m.exposure);
+        FOLD(m.exposure_prev);
+        FOLD(m.exposure_cause);
+        FOLD(m.exposure_contact);
+
+        /* The world: the range closes while the agent moves toward the target; in
+         * "false exposure" the target keeps its distance. */
+        if (fx != FALSE_EXPOSURE && (i.action == EE_ACTION_ADVANCE || i.action == EE_ACTION_TAKE_COVER)) {
+            distance -= (ee_fx)(((int64_t)i.speed * MODEL_CLOSE_STEP) >> 16);
+            if (distance < 0) distance = 0;
+        }
+    }
+    return r;
+}
+
+#undef FOLD
+
+/* The 1.0 chase through ee_tick_mind with the reservoirs held at zero (Zig: "a mind held
+ * at rest reproduces 1.0's chase trace exactly"). With the ten capabilities 1.1 defined
+ * it is the 1.0 chase digest; with 0xFFFFFFFF — which now includes
+ * EE_CAP_OBSERVATION_CUES and never gives a cue — the agent stalks (ADR-0014 §9). */
+static uint64_t run_chase_at_rest(uint32_t caps, unsigned *stalks)
+{
+    ee_init_desc desc;
+    memset(&desc, 0, sizeof desc);
+    desc.struct_size = (uint32_t)sizeof desc;
+    desc.abi_major = EE_ABI_MAJOR;
+    desc.abi_minor = EE_ABI_MINOR;
+    desc.capabilities = caps;
+    desc.max_agents = 1;
+    desc.rng_seed = 0xEE0000000000001ULL;
+    ee_context ctx;
+    memset(&ctx, 0, sizeof ctx);
+    if (ee_init(&desc, &ctx) != EE_STATUS_OK) {
+        failures++;
+        return 0;
+    }
+    ee_agent agent;
+    memset(&agent, 0, sizeof agent);
+    agent.rng_state = 0xEE0000000000001ULL;
+    ee_mind mind;
+    memset(&mind, 0, sizeof mind);
+    mind.struct_size = (uint32_t)sizeof mind;
+    uint64_t digest = 0;
+    *stalks = 0;
+    for (uint64_t t = 0; t < 10000u; ++t) {
+        const ee_snapshot snap = make_chase_snapshot(t);
+        ee_intent i;
+        memset(&i, 0, sizeof i);
+        if (ee_tick_mind(&ctx, &snap, &agent, &mind, &i, NULL) != EE_STATUS_OK) {
+            failures++;
+            break;
+        }
+        mind.arousal = 0;
+        mind.fear = 0;
+        mind.grievance = 0;
+        if (i.action == EE_ACTION_TAKE_COVER) (*stalks)++;
+        digest = digest * 1099511628211ULL + i.action;
+        digest = digest * 1099511628211ULL + i.target_id;
+        digest = digest * 1099511628211ULL + (uint64_t)(int64_t)i.move_x;
+        digest = digest * 1099511628211ULL + i.flags;
+    }
+    return digest;
+}
+
+static void print_model(const char *name, const struct model_run *r)
+{
+    printf("  model %-22s digest %llu (first_engage=%ld at=%d caught=%u@%ld exposed=%u exposed_no_cue=%u stalk=%u expiry=%ld own_attack=%u)\n",
+           name, (unsigned long long)r->digest, r->first_engage, (int)r->engage_distance, r->caught,
+           r->caught_tick, r->exposed_ticks, r->exposed_no_cue, r->stalk_selected, r->expiry_tick,
+           r->own_attack);
+}
+
+static int model_invariants(const struct model_run *r)
+{
+    return r->uncaused == 0u && r->unexplained == 0u && r->tells_mismatch == 0u;
+}
+
+static int model_is_one_one(const struct model_run *r)
+{
+    return r->exposed_ticks == 0u && r->stalk_ranked == 0u && r->caught == 0u && r->max_rank <= 5u;
+}
+
 int main(void)
 {
     /* Layout, as this compiler produced it. The header already asserted these at
@@ -464,6 +988,121 @@ int main(void)
         printf("  actions in 200 ticks: reload=%u advance=%u attack=%u flee=%u hold=%u investigate=%u\n",
                seen[EE_ACTION_RELOAD], seen[EE_ACTION_ADVANCE], seen[EE_ACTION_ATTACK],
                seen[EE_ACTION_FLEE], seen[EE_ACTION_HOLD], seen[EE_ACTION_INVESTIGATE]);
+    }
+
+    /* ABI 1.1: the mind. Four fixtures, four pinned digests shared with the Zig host,
+     * and the two measured override counts the slice is judged on. */
+    {
+        const uint32_t caps = EE_CAP_NAVMESH | EE_CAP_LINE_OF_SIGHT | EE_CAP_DAMAGE_EVENTS;
+        const uint32_t caps_no_damage = EE_CAP_NAVMESH | EE_CAP_LINE_OF_SIGHT;
+        const struct mind_run g = run_mind(GRUDGE, caps, 200u);
+        const struct mind_run gc = run_mind(GRUDGE, caps_no_damage, 200u);
+        const struct mind_run f = run_mind(FLINCH, caps, 300u);
+        const struct mind_run fc = run_mind(FLINCH_CONTROL, caps, 300u);
+        print_mind("grudge", &g);
+        print_mind("grudge-control", &gc);
+        print_mind("flinch", &f);
+        print_mind("flinch-control", &fc);
+
+        check(g.digest == 5543746349701543370ULL, "the grudge digest matches the pinned value");
+        check(gc.digest == 7615732920466510316ULL, "the grudge-control digest matches the pinned value");
+        check(f.digest == 8915218119681936373ULL, "the flinch digest matches the pinned value");
+        check(fc.digest == 5970917412374617350ULL, "the flinch-control digest matches the pinned value");
+
+        check(g.overrides == 37u, "the grudge shows commitment override on 37 ticks");
+        check(gc.overrides == 0u, "its control, without DAMAGE_EVENTS, shows none");
+        check(gc.max_grievance == 0u, "without DAMAGE_EVENTS grievance stays at zero");
+        check(f.startles == 1u && f.hesitates == 3u, "the flinch startles once and hesitates three ticks");
+        check(fc.startles == 0u && fc.hesitates == 0u, "its control shows no tell");
+        check(f.investigate == 39u && fc.investigate == 36u,
+              "arousal lengthens the memory: 39 investigations against the control's 36");
+        check(g.unexplained + gc.unexplained + f.unexplained + fc.unexplained == 0u,
+              "every selection is first in the ranking or the incumbent");
+        check(g.uncaused + gc.uncaused + f.uncaused + fc.uncaused == 0u,
+              "every token change has a cause, and no unchanged token has one");
+        check(g.over_mass + gc.over_mass + f.over_mass + fc.over_mass == 0u,
+              "attention never exceeds full mass");
+    }
+
+    {
+        const struct duel_run d = run_frightened_duel();
+        printf("  mind %-15s digest %llu (flee=%u switches=%u)\n", "frightened-duel",
+               (unsigned long long)d.digest, d.flee, d.switches);
+        check(d.digest == 11063771574841757445ULL, "the frightened-duel digest matches the pinned value");
+        check(d.switches == 0u && d.flee == 100u, "a frightened agent flees and does not flap");
+        check(d.unexplained == 0u && d.uncaused == 0u, "the frightened duel's trace is explained and caused");
+    }
+
+    {
+        const struct crowd_run c = run_crowd();
+        printf("  mind %-15s digest %llu (hesitates=%u first_flee=%d reload=%u flee_after_120=%d fear@119=%u)\n",
+               "crowd", (unsigned long long)c.digest, c.hesitates, c.first_flee, c.reload,
+               c.first_flee_after_120, (unsigned)c.fear_at_119);
+        check(c.digest == 2365169153326385312ULL, "the crowd digest matches the pinned value");
+        check(c.hesitates == 3u && c.first_flee == 13, "flight waits three ticks, then goes");
+        check(c.reload == 10u && c.attacks_90_119 == 20u, "the empty magazine is reloaded mid-engagement");
+        check(c.first_flee_after_120 == 120 && c.switches_after_120 == 0u,
+              "fear breaks the engagement when the wound returns, and the agent stays in flight");
+        check(c.fear_at_119 == 43413u, "fear before the contest is the pinned value");
+        check(c.unexplained == 0u && c.uncaused == 0u, "the crowd's trace is explained and caused");
+    }
+
+    /* ABI 1.2: the model. Four fixtures and four controls, eight pinned digests shared
+     * with the Zig host, and the measured figures the slice is judged on. */
+    {
+        const uint32_t caps = EE_CAP_NAVMESH | EE_CAP_LINE_OF_SIGHT | EE_CAP_OBSERVATION_CUES;
+        const uint32_t no_cues = EE_CAP_NAVMESH | EE_CAP_LINE_OF_SIGHT;
+        const struct model_run st = run_model(STALKER, caps, 200u);
+        const struct model_run stc = run_model(STALKER, no_cues, 200u);
+        const struct model_run ca = run_model(CAUGHT, caps, 200u);
+        const struct model_run cac = run_model(CAUGHT, no_cues, 200u);
+        const struct model_run fe = run_model(FALSE_EXPOSURE, caps, 200u);
+        const struct model_run fec = run_model(FALSE_EXPOSURE, no_cues, 200u);
+        const struct model_run am = run_model(AMBUSH, caps, 200u);
+        const struct model_run amc = run_model(AMBUSH, no_cues, 200u);
+        print_model("stalker", &st);
+        print_model("stalker-control", &stc);
+        print_model("caught", &ca);
+        print_model("caught-control", &cac);
+        print_model("false-exposure", &fe);
+        print_model("false-exposure-control", &fec);
+        print_model("ambush", &am);
+        print_model("ambush-control", &amc);
+
+        const uint32_t caps_1_1 = EE_CAP_NAVMESH | EE_CAP_LINE_OF_SIGHT | EE_CAP_RAYCAST
+            | EE_CAP_WAYPOINT_GRAPH | EE_CAP_SPAWN_RIGHTS | EE_CAP_ANIMATION_HOOKS | EE_CAP_DAMAGE_EVENTS
+            | EE_CAP_SOUND_EVENTS | EE_CAP_VEHICLE_BOARDING | EE_CAP_TERRAIN_HEIGHT;
+        unsigned rest_stalks = 0, all_stalks = 0;
+        const uint64_t rest = run_chase_at_rest(caps_1_1, &rest_stalks);
+        const uint64_t all_bits = run_chase_at_rest(0xFFFFFFFFu, &all_stalks);
+        printf("  model %-22s digest %llu (stalks=%u)\n", "chase-at-rest-1.1-caps", (unsigned long long)rest, rest_stalks);
+        printf("  model %-22s digest %llu (stalks=%u)\n", "chase-all-bits", (unsigned long long)all_bits, all_stalks);
+        check(rest == 12283675074724005768ULL && rest_stalks == 0u,
+              "a mind at rest with every 1.1 capability reproduces the 1.0 chase digest");
+        check(all_bits == 421035655961441872ULL && all_stalks > 0u,
+              "declaring every bit declares the cue capability: false concealment, pinned");
+
+        check(st.digest == 5067313941334346860ULL, "the stalker digest matches the pinned value");
+        check(stc.digest == 5359463348611598049ULL, "the stalker-control digest matches the pinned value");
+        check(ca.digest == 3395485040061069912ULL, "the caught digest matches the pinned value");
+        check(cac.digest == 5359463348611598049ULL, "the caught control is the stalker control: the cue bit is ignored without the capability");
+        check(fe.digest == 11105738738098638480ULL, "the false-exposure digest matches the pinned value");
+        check(fec.digest == 11366903142131820018ULL, "the false-exposure-control digest matches the pinned value");
+        check(am.digest == 1370696199260345134ULL, "the ambush digest matches the pinned value");
+        check(amc.digest == 10128845661911672413ULL, "the ambush-control digest matches the pinned value");
+
+        check(st.first_engage == 160 && st.engage_distance == 32768, "the stalker engages only inside strike range, at tick 160");
+        check(stc.first_engage == 64 && stc.engage_distance == 65536, "its control engages earlier, at tick 64, at attack range");
+        check(ca.caught == 1u && ca.caught_tick == 100 && ca.first_exposed == 100, "one CAUGHT tell, on the cue tick, exposed from it");
+        check(ca.stalk_after_cue == 0u, "after being caught the agent never stalks again");
+        check(fe.exposed_no_cue == 90u && fec.exposed_no_cue == 0u, "false exposure: 90 exposed ticks with no cue, against 0");
+        check(fe.expiry_tick == 111 && fe.first_stalk_after_cue == 111, "the belief expires at 111 and the stalk resumes");
+        check(am.first_exposed == 0 && am.own_attack == 1u && am.expiry_tick == 120, "the agent's own attack sets exposure, which then expires");
+        check(model_is_one_one(&stc) && model_is_one_one(&cac) && model_is_one_one(&fec) && model_is_one_one(&amc),
+              "every control is ABI 1.1: no exposure, no stalk, no CAUGHT");
+        check(model_invariants(&st) && model_invariants(&stc) && model_invariants(&ca) && model_invariants(&cac)
+              && model_invariants(&fe) && model_invariants(&fec) && model_invariants(&am) && model_invariants(&amc),
+              "every exposure change has a cause, every selection is explained, every tell is on the intent");
     }
 
     if (failures) {

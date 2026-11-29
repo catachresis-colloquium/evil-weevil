@@ -4,7 +4,7 @@
 #
 # install-toolchain.sh — the three tools this repository cannot be checked without.
 #
-#   bash scripts/install-toolchain.sh [--check] [--prefix DIR]
+#   bash scripts/install-toolchain.sh [--check] [--prefix DIR] [--only TOOL ...]
 #
 #     --check    report what is present and missing; install nothing, exit 1 if
 #                anything is missing. Use this in CI as a fast preflight, and on
@@ -13,6 +13,11 @@
 #                CI passes a directory it caches; the default is a cache path
 #                precisely so a local install is also a cache and never lands in
 #                the repository.
+#     --only     install and verify only TOOL (zig, idris2 or just); repeat it
+#                for more than one. The default is all three. A job that needs
+#                only `just` (the house gates in seam.yml) takes it from here, so
+#                it gets the same pinned, SHA-256-checked binary and not a second
+#                download written into a workflow.
 #
 # WHY A SCRIPT AND NOT A LIST OF APT PACKAGES
 #
@@ -56,13 +61,29 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 PREFIX="${EE_TOOLCHAIN_PREFIX:-$HOME/.cache/evil-weevil/toolchain}"
 CHECK_ONLY=0
+# Which tools this run is about. All three unless --only narrows it.
+WANT_ZIG=1
+WANT_IDRIS2=1
+WANT_JUST=1
+ONLY_SEEN=0
+
+usage() { echo "usage: $(basename "$0") [--check] [--prefix DIR] [--only zig|idris2|just ...]" >&2; }
 
 while [ $# -gt 0 ]; do
     case "$1" in
         --check) CHECK_ONLY=1 ;;
         --prefix) PREFIX="${2:?--prefix needs a directory}"; shift ;;
-        -h|--help) sed -n '4,12p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
-        *) echo "usage: $(basename "$0") [--check] [--prefix DIR]" >&2; exit 2 ;;
+        --only)
+            if [ "$ONLY_SEEN" -eq 0 ]; then WANT_ZIG=0; WANT_IDRIS2=0; WANT_JUST=0; ONLY_SEEN=1; fi
+            case "${2:-}" in
+                zig) WANT_ZIG=1 ;;
+                idris2) WANT_IDRIS2=1 ;;
+                just) WANT_JUST=1 ;;
+                *) echo "--only needs one of: zig, idris2, just (got '${2:-}')" >&2; usage; exit 2 ;;
+            esac
+            shift ;;
+        -h|--help) sed -n '4,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        *) usage; exit 2 ;;
     esac
     shift
 done
@@ -70,30 +91,67 @@ done
 say()  { printf '%s\n' "$*"; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
-# The installed version, or empty. Tolerant of tools that print to stderr.
+# The installed version, or empty. Tolerant of tools that print to stderr AND of
+# tools that are present but cannot run: under `set -euo pipefail` a failing
+# `idris2 --version` failed the pipeline and silently killed the whole script at
+# this assignment (exit 127, no output) the moment a cached idris2 without its
+# Chez interpreter was on PATH. A tool that does not run has no version; saying
+# so, and carrying on to repair it, is this function's job.
 zig_version() {
     have zig || return 0
-    zig version 2>/dev/null | head -1
+    { zig version 2>/dev/null || true; } | head -1
 }
 idris2_version() {
     have idris2 || return 0
-    idris2 --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9.]*\).*/\1/p' | head -1
+    # Tolerant of an idris2 that cannot start (a missing Chez runtime): under
+    # pipefail its failure here would end the script before verify_idris2 could say why.
+    { idris2 --version 2>/dev/null || true; } | sed -n 's/.*version \([0-9][0-9.]*\).*/\1/p' | head -1
 }
 just_version() {
     have just || return 0
-    just --version 2>/dev/null | sed -n 's/^just \([0-9][0-9.]*\).*/\1/p' | head -1
+    { just --version 2>/dev/null || true; } | sed -n 's/^just \([0-9][0-9.]*\).*/\1/p' | head -1
 }
+
+# Look where this script installs FIRST. A restored CI cache puts the tools under
+# $PREFIX/bin before that directory is on the job's PATH; without this the cached
+# tools were reported as "have none" and the run took the install paths blind.
+export PATH="$PREFIX/bin:$PATH"
 
 ZIG_HAVE="$(zig_version)"
 IDRIS2_HAVE="$(idris2_version)"
 JUST_HAVE="$(just_version)"
 
+# Run as root (a container) or through sudo (a CI runner, a workstation).
+SUDO=""
+[ "$(id -u)" -eq 0 ] || SUDO="sudo"
+
 # ── Verify, rather than announce ─────────────────────────────────────────────
 # A toolchain script's job is that the tools WORK, not that they exist. A compiler
 # that starts and cannot find its own base library is a failure no version string
 # reveals — and it is the failure a relocated install produces.
+#
+# Two probes, because they fail independently and the first alone was not enough.
+# The type-check probe needs only the LIBRARIES. Building an executable also needs
+# the backend SUPPORT files (chez/support.ss, libidris2_support.so), and those can
+# be missing while every library is present: from 2026-10-01 until this probe
+# existed, CI's install passed the type-check probe, `just proof-check-idris2`
+# passed, and `just seam-check` died at its first command building the ABI
+# generator ("Can't find data file chez/support.ss"). The seam gate has to build
+# and run a program, so the verification has to as well.
+#
+# Returns 0 if both pass, 1 if the libraries are unreachable, 2 if a program cannot
+# be built or does not run correctly, 3 if idris2 cannot start at all because the
+# Chez Scheme RUNTIME it is compiled for is missing (see idris2_interpreter).
 verify_idris2() {
-    local probe
+    local probe rc=0 launcher interp
+    launcher="$(command -v idris2 || true)"
+    if [ -n "$launcher" ]; then
+        interp="$(idris2_interpreter "$launcher")"
+        if [ -n "$interp" ] && [ ! -x "$interp" ]; then
+            MISSING_INTERPRETER="$interp"
+            return 3
+        fi
+    fi
     probe="$(mktemp -d)"
     cat > "$probe/Probe.idr" <<'PROBE'
 module Probe
@@ -105,41 +163,134 @@ import Data.Nat
 theCompilersBaseLibraryIsReachable : LTE 3 5
 theCompilersBaseLibraryIsReachable = LTESucc (LTESucc (LTESucc LTEZero))
 PROBE
-    if ( cd "$probe" && idris2 --check Probe.idr >/dev/null 2>&1 ); then
-        rm -rf "$probe"
-        return 0
+    cat > "$probe/Main.idr" <<'PROBE'
+module Main
+
+main : IO ()
+main = putStrLn "ee-codegen-probe-ok"
+PROBE
+    if ! idris2 --version >/dev/null 2>&1; then
+        rc=3
+    elif ! ( cd "$probe" && idris2 --check Probe.idr >/dev/null 2>&1 ); then
+        rc=1
+    elif [ "$( cd "$probe" && idris2 Main.idr -o probe >/dev/null 2>&1 \
+               && ./build/exec/probe 2>/dev/null )" != "ee-codegen-probe-ok" ]; then
+        # Checked by the program's OUTPUT, not by idris2's exit status: idris2
+        # exits 0 after "INTERNAL ERROR: Can't find data file", having built
+        # nothing (measured with 0.7.0).
+        rc=2
     fi
     rm -rf "$probe"
-    return 1
+    return "$rc"
+}
+
+# The interpreter the installed idris2 needs, or nothing if it cannot be read.
+#
+# ADDED 2026-11-14 (a CI fix, found on the first cache HIT of the toolchain cache).
+# The idris2 this script builds is a launcher script that execs
+# bin/idris2_app/idris2.so, and idris2.so is a Chez Scheme PROGRAM: its first line is
+# `#!/usr/bin/chezscheme --program`. So idris2 needs the Chez Scheme RUNTIME every time
+# it runs, not only while it is bootstrapped. This script used to install Chez only on
+# the build path, so a toolchain restored from a cache onto a fresh runner could not
+# start ("idris2.so: not found"), and the verification below then blamed the base
+# libraries. Measured: main's run at 5c614d7 was a cache miss and passed; the first run
+# to hit the cache it saved failed exactly so.
+idris2_interpreter() {
+    local launcher app
+    launcher="$(readlink -f -- "$1" 2>/dev/null || true)"
+    [ -n "$launcher" ] || return 0
+    app="$(dirname "$launcher")/idris2_app/idris2.so"
+    [ -f "$app" ] || return 0
+    head -c 256 "$app" | LC_ALL=C sed -n '1s/^#![[:space:]]*\([^[:space:]]*\).*/\1/p'
+}
+
+# Make sure the Chez Scheme runtime that idris2 at $1 needs is present, installing it
+# if it is not. Called on EVERY path that will run idris2, built or restored.
+ensure_chez_runtime() {
+    local interp
+    interp="$(idris2_interpreter "$1")"
+    [ -n "$interp" ] || return 0
+    [ -x "$interp" ] && return 0
+    say "    idris2 needs the Chez Scheme runtime at $interp, which is missing"
+    say "    installing chezscheme"
+    if ! { $SUDO apt-get update -qq && $SUDO apt-get install -y -qq chezscheme; }; then
+        say "    FAIL: could not install chezscheme, and idris2 cannot start without"
+        say "          $interp. Install Chez Scheme, then re-run this script."
+        return 1
+    fi
+    if [ ! -x "$interp" ]; then
+        say "    FAIL: installing chezscheme did not provide $interp."
+        say "          idris2 cannot start without it. Install Chez Scheme so that"
+        say "          $interp exists, then re-run this script."
+        return 1
+    fi
+}
+
+# Why verify_idris2 failed, in words a person can act on.
+explain_idris2_failure() {
+    case "$1" in
+        3) say "      idris2 cannot start: it is a Chez Scheme program, and the interpreter it"
+           say "      needs, ${MISSING_INTERPRETER:-chezscheme}, is missing. Install Chez Scheme"
+           say "      (apt-get install chezscheme), or run this script without --check." ;;
+        1) say "      idris2 cannot find its base libraries (a module importing Data.Nat"
+           say "      does not type-check)." ;;
+        2) say "      idris2 type-checks but cannot build and run a program: its backend"
+           say "      support files (chez/support.ss, libidris2_support.so) are not where"
+           say "      it looks. This is the half-installed layout this script produced"
+           say "      before 2026-11-14; reinstalling with this script repairs it." ;;
+    esac
 }
 
 say "evil-weevil toolchain"
-say "  zig     want $ZIG_VERSION  have ${ZIG_HAVE:-none}"
-say "  idris2 want $IDRIS2_VERSION  have ${IDRIS2_HAVE:-none}"
-say "  just    want $JUST_VERSION  have ${JUST_HAVE:-none}"
+[ "$WANT_ZIG" -eq 1 ]    && say "  zig     want $ZIG_VERSION  have ${ZIG_HAVE:-none}"
+[ "$WANT_IDRIS2" -eq 1 ] && say "  idris2 want $IDRIS2_VERSION  have ${IDRIS2_HAVE:-none}"
+[ "$WANT_JUST" -eq 1 ]   && say "  just    want $JUST_VERSION  have ${JUST_HAVE:-none}"
 
 missing=0
-[ "$ZIG_HAVE" = "$ZIG_VERSION" ] || missing=$((missing + 1))
-[ "$IDRIS2_HAVE" = "$IDRIS2_VERSION" ] || missing=$((missing + 1))
-[ "$JUST_HAVE" = "$JUST_VERSION" ] || missing=$((missing + 1))
+[ "$WANT_ZIG" -eq 0 ]    || [ "$ZIG_HAVE" = "$ZIG_VERSION" ]       || missing=$((missing + 1))
+[ "$WANT_IDRIS2" -eq 0 ] || [ "$IDRIS2_HAVE" = "$IDRIS2_VERSION" ] || missing=$((missing + 1))
+[ "$WANT_JUST" -eq 0 ]   || [ "$JUST_HAVE" = "$JUST_VERSION" ]     || missing=$((missing + 1))
+
+# An idris2 at the right version that fails verification is a broken install, not
+# a missing one. --check reports it and fails; an install run rebuilds it, rather
+# than exiting and leaving the broken copy for the next run to find again.
+IDRIS2_BROKEN=0
+if [ "$WANT_IDRIS2" -eq 1 ] && [ "$IDRIS2_HAVE" = "$IDRIS2_VERSION" ]; then
+    verify_rc=0
+    verify_idris2 || verify_rc=$?
+    if [ "$verify_rc" -ne 0 ]; then
+        say ""
+        say "  idris2 $IDRIS2_HAVE at $(command -v idris2) FAILS verification:"
+        explain_idris2_failure "$verify_rc"
+        IDRIS2_BROKEN=1
+        missing=$((missing + 1))
+    fi
+elif [ "$WANT_IDRIS2" -eq 1 ] && have idris2; then
+    # An idris2 that cannot even report its version may be one whose Chez Scheme
+    # runtime is missing (a cache restored onto a fresh machine). Say so, rather than
+    # reporting it as absent. It is already counted as missing above.
+    verify_rc=0
+    verify_idris2 || verify_rc=$?
+    if [ "$verify_rc" -eq 3 ]; then
+        say ""
+        say "  idris2 at $(command -v idris2) cannot start:"
+        explain_idris2_failure "$verify_rc"
+    fi
+fi
 
 if [ "$missing" -eq 0 ]; then
-    if verify_idris2; then
-        say ""
-        say "PASS: all three tools present at the pinned versions, and idris2 compiles"
-        say "      a module that imports Data.Nat."
-        say "      (zig: $(command -v zig), idris2: $(command -v idris2), just: $(command -v just))"
-        exit 0
-    fi
     say ""
-    say "FAIL: idris2 is at the right version but cannot find its base library."
-    say "      Check IDRIS2_PREFIX, \$HOME/.idris2, or reinstall with this script."
-    exit 1
+    say "PASS: every requested tool is present at its pinned version."
+    [ "$WANT_IDRIS2" -eq 1 ] && say "      idris2 type-checks a module importing Data.Nat AND builds and runs a program."
+    [ "$WANT_ZIG" -eq 1 ]    && say "      zig:    $(command -v zig)"
+    [ "$WANT_IDRIS2" -eq 1 ] && say "      idris2: $(command -v idris2)"
+    [ "$WANT_JUST" -eq 1 ]   && say "      just:   $(command -v just)"
+    exit 0
 fi
 
 if [ "$CHECK_ONLY" -eq 1 ]; then
     say ""
-    say "FAIL: $missing tool(s) missing or at the wrong version."
+    say "FAIL: $missing tool(s) missing, at the wrong version, or failing verification."
     say "      Run: bash scripts/install-toolchain.sh   (or --prefix DIR to choose where)"
     exit 1
 fi
@@ -202,11 +353,52 @@ install_idris2() {
     say ""
     say "==> idris2 $IDRIS2_VERSION (bootstrapped with Chez Scheme)"
     local dir="$PREFIX/idris2-$IDRIS2_VERSION"
+    mkdir -p "$PREFIX/bin"
+    # An install already in the prefix (a restored cache, an earlier run) is
+    # VERIFIED before it is reused, and rebuilt if it fails. It used to be trusted
+    # because bin/idris2 existed, which is how a cache hit reached the final
+    # verification with an idris2 that could not start.
+    #
+    # Chez Scheme is a RUN-TIME dependency, not only a build-time one: bin/idris2
+    # executes bin/idris2_app/idris2.so, whose first line names the interpreter it
+    # was built for (`#!/usr/bin/chezscheme --program`). No cache of the prefix can
+    # carry a system package, so the interpreter THAT LINE NAMES is ensured before
+    # the install is verified. Any `scheme` or `chez` on PATH is not enough: if it
+    # is not that path, idris2 still cannot start, verification answers rc=3, and a
+    # good cache is thrown away and rebuilt from source.
+    #
+    # If that interpreter cannot be supplied (a cache built where Chez lived at a
+    # path no package provides), the install is not abandoned: verification answers
+    # rc=3 and the install is rebuilt against the Chez this machine has, as before.
+    if [ -x "$dir/bin/idris2" ]; then
+        ensure_chez_runtime "$dir/bin/idris2" \
+            || say "    the cached install's interpreter cannot be supplied; it will be rebuilt"
+        ln -sf "$dir/bin/idris2" "$PREFIX/bin/idris2"
+        local reuse_rc=0
+        verify_idris2 || reuse_rc=$?
+        if [ "$reuse_rc" -eq 0 ]; then
+            say "    reusing the install at $dir (verified: it builds and runs a program)"
+        else
+            say "    the install at $dir fails verification; rebuilding it:"
+            explain_idris2_failure "$reuse_rc"
+            rm -rf "$dir"
+        fi
+    fi
     if [ ! -x "$dir/bin/idris2" ]; then
-        if ! have chezscheme && ! have scheme && ! have chez; then
-            say "    installing chezscheme (needs sudo)"
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq chezscheme libgmp-dev build-essential
+        # Bootstrapping needs a Chez Scheme of any name, plus make, a C compiler and
+        # GMP's headers. Each is checked on its own: the reuse path above may have
+        # just installed chezscheme, which brings none of the others with it.
+        local build_pkgs=""
+        have chezscheme || have scheme || have chez || build_pkgs="chezscheme"
+        { have make && have cc; } || build_pkgs="$build_pkgs build-essential"
+        if ! { have cc && printf '#include <gmp.h>\n' | cc -E -x c - >/dev/null 2>&1; }; then
+            build_pkgs="$build_pkgs libgmp-dev"
+        fi
+        if [ -n "$build_pkgs" ]; then
+            say "    installing what bootstrapping Idris2 needs:$build_pkgs"
+            $SUDO apt-get update -qq
+            # shellcheck disable=SC2086  # a word list, split on purpose
+            $SUDO apt-get install -y -qq $build_pkgs
         fi
         local scheme
         scheme="$(command -v chezscheme || command -v scheme || command -v chez)"
@@ -221,28 +413,40 @@ install_idris2() {
             rm -f "$PREFIX/src/idris2.tar.gz"
         fi
 
+        # ONE prefix, given to BOTH steps. `make bootstrap` compiles the prefix
+        # INTO the binary (src/IdrisPaths.idr, `yprefix`), and that compiled-in
+        # prefix is where idris2 looks for everything at run time: its base
+        # libraries and its backend support files alike.
+        #
+        # CORRECTED 2026-11-14. This used to pass PREFIX to `make install` only. The
+        # bootstrap then compiled in the default, ~/.idris2, so the libraries (which
+        # `make install` installs by running idris2 --install) followed the binary
+        # to ~/.idris2, while the support files (installed by plain `make`) went to
+        # $dir. The comment here read that split as a property of Idris2 and kept
+        # it. The result type-checked and could not build a program, and the seam
+        # gate needs to build one. With one prefix, everything is under $dir, and
+        # ~/.idris2 is not used at all.
+        #
+        # `make clean` first: a source tree bootstrapped against another prefix
+        # carries build products that the new prefix must not inherit.
         say "    bootstrapping (this takes minutes; -j1 because stage 2 is memory-hungry)"
-        ( cd "$src" && SCHEME="$scheme" make bootstrap -j1 )
+        ( cd "$src" && make clean >/dev/null 2>&1 || true )
+        ( cd "$src" && SCHEME="$scheme" make bootstrap -j1 PREFIX="$dir" )
         ( cd "$src" && make install PREFIX="$dir" )
-
-        # Idris2 finds its support files and base libraries through IDRIS2_PREFIX,
-        # defaulting to ~/.idris2 — deliberately NOT under the --prefix we pass to
-        # make (measured: the libraries land in the default location even when an
-        # install PREFIX is given). That default is left alone rather than fought:
-        # it means a bare `idris2 --check foo.idr` works with no environment set,
-        # which is what a contributor expects and what the justrecipes assume. CI
-        # therefore caches ~/.idris2 as well as the prefix. Set IDRIS2_PREFIX
-        # yourself to relocate it; this script does not move libraries it did not
-        # put there.
     fi
+    # The runtime, whether idris2 was just built or was restored from a cache.
+    ensure_chez_runtime "$dir/bin/idris2"
     mkdir -p "$PREFIX/bin"
     ln -sf "$dir/bin/idris2" "$PREFIX/bin/idris2"
     say "    installed $("$PREFIX/bin/idris2" --version | head -1) at $dir/bin/idris2"
 }
 
-[ "$JUST_HAVE" = "$JUST_VERSION" ] || install_just
-[ "$ZIG_HAVE" = "$ZIG_VERSION" ] || install_zig
-[ "$IDRIS2_HAVE" = "$IDRIS2_VERSION" ] || install_idris2
+[ "$WANT_JUST" -eq 0 ] || [ "$JUST_HAVE" = "$JUST_VERSION" ] || install_just
+[ "$WANT_ZIG" -eq 0 ]  || [ "$ZIG_HAVE" = "$ZIG_VERSION" ]   || install_zig
+# A broken install at the right version is rebuilt too: the version is not the test.
+if [ "$WANT_IDRIS2" -eq 1 ] && { [ "$IDRIS2_HAVE" != "$IDRIS2_VERSION" ] || [ "$IDRIS2_BROKEN" -eq 1 ]; }; then
+    install_idris2
+fi
 
 # ── Verify, rather than announce ─────────────────────────────────────────────
 # The point of a toolchain script is that the tools WORK, not that they exist. A
@@ -257,16 +461,26 @@ say ""
 # shape a verification step can take.
 export PATH="$PREFIX/bin:$PATH"
 say "==> verifying the installed toolchain"
-if verify_idris2; then
-    say "    idris2: compiles a module that imports Data.Nat"
-else
-    say "    FAIL: idris2 cannot compile a module importing Data.Nat."
-    say "          Its libraries are not where it looks for them."
-    say "          Check IDRIS2_PREFIX (to relocate) or \$HOME/.idris2."
-    exit 1
+if [ "$WANT_IDRIS2" -eq 1 ]; then
+    verify_rc=0
+    verify_idris2 || verify_rc=$?
+    if [ "$verify_rc" -eq 0 ]; then
+        say "    idris2: type-checks a module importing Data.Nat, and builds and runs a program"
+    else
+        say "    FAIL: the idris2 just installed does not verify."
+        explain_idris2_failure "$verify_rc"
+        exit 1
+    fi
 fi
-say "    zig:    $(zig version) at $(command -v zig)"
-say "    just:   $(just --version) at $(command -v just)"
+# Each requested tool must RUN at its pinned version, not merely exist on PATH.
+if [ "$WANT_ZIG" -eq 1 ]; then
+    [ "$(zig_version)" = "$ZIG_VERSION" ] || { say "    FAIL: zig does not run at $ZIG_VERSION"; exit 1; }
+    say "    zig:    $(zig version) at $(command -v zig)"
+fi
+if [ "$WANT_JUST" -eq 1 ]; then
+    [ "$(just_version)" = "$JUST_VERSION" ] || { say "    FAIL: just does not run at $JUST_VERSION"; exit 1; }
+    say "    just:   $(just --version) at $(command -v just)"
+fi
 
 say "==================================================================="
 say "Add the toolchain to this shell:"

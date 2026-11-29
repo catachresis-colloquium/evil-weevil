@@ -325,6 +325,90 @@ contextU64Aligned : ( (24 `mod` 8) = 0, (64 `mod` 8) = 0 )
 contextU64Aligned = (Refl, Refl)
 
 --------------------------------------------------------------------------------
+-- ee_mind — 56 bytes, caller-owned, ABI 1.1 (ADR-0013)
+--------------------------------------------------------------------------------
+
+export
+mindOffsets : offsetsOf [4, 4, 8, 8, 4, 4, 4, 4, 4, 4, 2, 2, 1, 1, 1, 1] =
+  [0, 4, 8, 16, 24, 28, 32, 36, 40, 44, 48, 50, 52, 53, 54, 55]
+mindOffsets = Refl
+
+export
+mindSize : totalOf [4, 4, 8, 8, 4, 4, 4, 4, 4, 4, 2, 2, 1, 1, 1, 1] = 56
+mindSize = Refl
+
+export
+mindSizeAligned : (56 `mod` 8) = 0
+mindSizeAligned = Refl
+
+||| `struct_size` is at offset 0, as in `ee_init_desc`, so a host can be told it
+||| passed the wrong struct before a single other field is trusted.
+export
+mindStructSizeFirst : offsetAt 0 [4, 4, 8, 8, 4, 4, 4, 4, 4, 4, 2, 2, 1, 1, 1, 1] = 0
+mindStructSizeFirst = Refl
+
+||| The two u64 words (the previous tick's contact ids) at 8 and 16, the two u16s at
+||| 48 and 50: every field sits on its own alignment, so no compiler pads.
+export
+mindFieldsAligned : ( (8 `mod` 8) = 0, (16 `mod` 8) = 0, (48 `mod` 2) = 0, (50 `mod` 2) = 0 )
+mindFieldsAligned = (Refl, Refl, Refl, Refl)
+
+--------------------------------------------------------------------------------
+-- ee_mind_trace — 32 bytes, written by the kernel, ABI 1.1 (ADR-0013)
+--------------------------------------------------------------------------------
+
+export
+mindTraceOffsets : offsetsOf [4, 4, 8, 4, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1] =
+  [0, 4, 8, 16, 20, 22, 24, 25, 26, 27, 28, 29, 30, 31]
+mindTraceOffsets = Refl
+
+export
+mindTraceSize : totalOf [4, 4, 8, 4, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1] = 32
+mindTraceSize = Refl
+
+export
+mindTraceSizeAligned : (32 `mod` 8) = 0
+mindTraceSizeAligned = Refl
+
+||| `tick` (u64) at 8, `attention` and `cause_contact` (u16) at 20 and 22.
+export
+mindTraceFieldsAligned : ( (8 `mod` 8) = 0, (20 `mod` 2) = 0, (22 `mod` 2) = 0 )
+mindTraceFieldsAligned = (Refl, Refl, Refl)
+
+--------------------------------------------------------------------------------
+-- ee_model_trace (ABI 1.2, ADR-0014): the 1.1 trace as its first member, then the model
+--------------------------------------------------------------------------------
+
+||| The 1.1 record occupies [0, 32) and the model's fields follow it with no gap.
+export
+modelTraceOffsets : offsetsOf [32, 2, 1, 1, 1, 1, 2] = [0, 32, 34, 35, 36, 37, 38]
+modelTraceOffsets = Refl
+
+export
+modelTraceSize : totalOf [32, 2, 1, 1, 1, 1, 2] = 40
+modelTraceSize = Refl
+
+export
+modelTraceSizeAligned : (40 `mod` 8) = 0
+modelTraceSizeAligned = Refl
+
+||| THE 1.1 RECORD IS A PREFIX: the first member's size is exactly the 1.1 trace's
+||| size, and it sits at offset 0, so `struct_size` — the 1.1 record's first field — is
+||| at offset 0 of the 1.2 record too. That is what lets `ee_tick_mind` read one field to
+||| learn which record it was handed, and what keeps a 1.1 host's 32-byte buffer safe.
+export
+mindTraceIsThePrefix :
+  ( sizeAt 0 [32, 2, 1, 1, 1, 1, 2] = totalOf [4, 4, 8, 4, 2, 2, 1, 1, 1, 1, 1, 1, 1, 1]
+  , offsetAt 0 [32, 2, 1, 1, 1, 1, 2] = 0 )
+mindTraceIsThePrefix = (Refl, Refl)
+
+||| The embedded record starts on an 8-byte boundary (its `tick` is a u64), and the
+||| model's u16 fields on 2-byte boundaries.
+export
+modelTraceFieldsAligned : ( (0 `mod` 8) = 0, (32 `mod` 2) = 0, (38 `mod` 2) = 0 )
+modelTraceFieldsAligned = (Refl, Refl, Refl)
+
+--------------------------------------------------------------------------------
 -- Cross-struct facts
 --------------------------------------------------------------------------------
 
@@ -338,5 +422,13 @@ allStructSizesAligned : ( (8 `mod` 8) = 0
                         , (184 `mod` 8) = 0
                         , (48 `mod` 8) = 0
                         , (48 `mod` 8) = 0
-                        , (72 `mod` 8) = 0 )
-allStructSizesAligned = (Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+                        , (72 `mod` 8) = 0
+                        , (56 `mod` 8) = 0
+                        , (32 `mod` 8) = 0 )
+allStructSizesAligned = (Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl, Refl)
+
+||| ABI 1.2: the one struct it adds keeps the rule (40 is a multiple of 8). A separate
+||| theorem, so the nine-struct statement above is unchanged.
+export
+modelStructSizeAligned : (40 `mod` 8) = 0
+modelStructSizeAligned = Refl
